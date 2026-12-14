@@ -81,6 +81,31 @@ func TestRefExists(t *testing.T) {
 	}
 }
 
+// With no origin/HEAD and no main, master or develop, the head branch was
+// whatever branch was checked out, so sync treated a feature branch as the
+// trunk and rebased (and force-pushed) the real trunk onto it, and nuke
+// deleted the real trunk. It falls back to init.defaultBranch instead.
+func TestHeadBranchIsNeverTheCheckedOutBranch(t *testing.T) {
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
+	dir := setupTestRepo(t)
+	chdir(t, dir)
+	for _, args := range [][]string{{"branch", "-m", "main", "release"}, {"checkout", "-q", "-b", "feat"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	if got := detectHeadBranch(); got != "main" {
+		t.Fatalf("without init.defaultBranch: detectHeadBranch() = %q, want main", got)
+	}
+	if out, err := exec.Command("git", "-C", dir, "config", "init.defaultBranch", "release").CombinedOutput(); err != nil {
+		t.Fatalf("git config: %s", out)
+	}
+	if got := detectHeadBranch(); got != "release" {
+		t.Fatalf("with init.defaultBranch=release: detectHeadBranch() = %q, want release", got)
+	}
+}
+
 // In a master-trunk repo with a tag named main, the head branch was detected
 // as "main" (the tag), so gx nuke master no longer counted master as the
 // trunk and deleted it.

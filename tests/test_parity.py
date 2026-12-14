@@ -110,7 +110,7 @@ class Repo:
         for c in commits:
             self.commit(c)
 
-    def stack(self, rel: dict[str, str]) -> None:
+    def stack(self, rel: dict[str, str], trunk: str = "main") -> None:
         """Write stack.json recording child -> parent with the parents' current heads."""
         branches = {
             child: {"parent": parent, "parent_head": self.git("rev-parse", self.ref(parent))}
@@ -118,7 +118,7 @@ class Repo:
         }
         d = self.work / ".git" / "gx"
         d.mkdir(parents=True, exist_ok=True)
-        (d / "stack.json").write_text(json.dumps({"branches": branches, "metadata": {"main_branch": "main"}}))
+        (d / "stack.json").write_text(json.dumps({"branches": branches, "metadata": {"main_branch": trunk}}))
 
     def push(self, *branches: str) -> None:
         self.git("push", "-q", "origin", *branches)
@@ -694,6 +694,75 @@ def test_branches_named_like_options(tmp_path, args):
         assert go.snap["head"] == "refs/heads/-feat", go.out
     if args[0] == "sync":
         assert go.repo.subjects("-feat", "main") == ["f1"]
+
+
+def _release_trunk(r: Repo) -> None:
+    """The trunk is "release": no main, master or develop and no origin/HEAD; feat is checked out.
+
+    release moved on after feat branched off. Go used to take the checked-out
+    branch for the head branch here instead of init.defaultBranch.
+    """
+    r.git("branch", "-m", "main", "release")
+    r.git("push", "-q", "-u", "origin", "release")
+    r.git("symbolic-ref", "HEAD", "refs/heads/release", cwd=r.origin)
+    r.git("push", "-q", "origin", "--delete", "main")
+    r.git("remote", "set-head", "origin", "-d", check=False)
+    r.git("config", "init.defaultBranch", "release")
+    r.branch("feat", "release", "f1")
+    r.git("push", "-q", "-u", "origin", "feat")
+    r.git("checkout", "-q", "release")
+    r.commit("r1")
+    r.push("release")
+    r.git("checkout", "-q", "feat")
+
+
+@pytest.mark.parametrize("args", [
+    ["sync", "--no-fetch"],
+    ["sync", "--no-fetch", "feat", "release"],
+    ["nuke", "release", "--yes"],
+])
+def test_checked_out_branch_is_never_the_trunk(tmp_path, args):
+    def setup(r: Repo) -> None:
+        _release_trunk(r)
+        if args == ["sync", "--no-fetch"]:
+            r.stack({"feat": "release"}, trunk="release")
+
+    go, py = both(tmp_path, setup, args, stdin="y\n")
+    for res in (go, py):
+        r = res.repo
+        release = r.git("rev-parse", "refs/heads/release")
+        # release is never rebased, pushed or deleted.
+        assert r.git("rev-parse", "refs/heads/release", cwd=r.origin) == release, res.out
+        assert r.subjects("release")[0] == "r1"
+        if args[0] == "sync":
+            assert res.code == 0, res.out
+            assert r.subjects("feat", "release") == ["f1"], res.out
+            assert r.git("rev-parse", "feat") == r.git("rev-parse", "feat", cwd=r.origin)
+        else:
+            assert res.code != 0, res.out
+            assert "HEAD branch" in res.out, res.out
+
+
+@pytest.mark.parametrize("args", [["nuke", "stable", "--yes"], ["sweep", "--yes"]])
+def test_configured_trunk_is_never_deleted(tmp_path, args):
+    # gx init --trunk stable: stable is the trunk even though main exists and
+    # contains it, so it looks merged.
+    def setup(r: Repo) -> None:
+        r.git("branch", "stable")
+        r.push("stable")
+        r.commit("m1")
+        r.push("main")
+        r.branch("feat", "stable", "f1")
+        r.stack({"feat": "stable"}, trunk="stable")
+        r.git("checkout", "-q", "main")
+
+    go, py = both(tmp_path, setup, args, stdin="y\n")
+    for res in (go, py):
+        assert "refs/heads/stable " in res.snap["refs"], res.out
+        assert "refs/heads/stable " in res.snap["origin_refs"], res.out
+        if args[0] == "nuke":
+            assert res.code != 0, res.out
+            assert "trunk" in res.out, res.out
 
 
 def _locked_and_protected(r: Repo) -> None:

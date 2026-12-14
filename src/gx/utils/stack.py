@@ -107,6 +107,17 @@ def load_stack_config() -> dict:
         raise typer.Exit(1) from exc
 
 
+def get_configured_trunk() -> str:
+    """The trunk recorded by gx init (--trunk), or "" when there is no readable stack config."""
+    try:
+        data = json.loads(_config_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    metadata = data.get("metadata") if isinstance(data, dict) else None
+    trunk = metadata.get("main_branch") if isinstance(metadata, dict) else None
+    return trunk if isinstance(trunk, str) else ""
+
+
 def save_stack_config(config: dict) -> None:
     """Write config to .git/gx/stack.json."""
     path = _config_path()

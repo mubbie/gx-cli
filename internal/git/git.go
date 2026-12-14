@@ -157,9 +157,11 @@ func detectHeadBranch() string {
 		}
 	}
 
-	// Last resort: use whatever branch HEAD is on
-	if branch, err := CurrentBranch(); err == nil && branch != "" {
-		return branch
+	// The branch new repositories start on. Never the checked-out branch:
+	// commands treat the head branch as the trunk, and sync, nuke and sweep
+	// refuse to rebase or delete it.
+	if name := RunUnchecked("config", "--get", "init.defaultBranch"); name != "" && LocalBranchExists(name) {
+		return name
 	}
 	return "main"
 }

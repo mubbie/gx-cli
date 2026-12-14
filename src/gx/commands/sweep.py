@@ -20,6 +20,7 @@ from gx.utils.git import (
     run_git,
     time_ago,
 )
+from gx.utils.stack import get_configured_trunk
 
 
 def _branch_dates() -> dict[str, str]:
@@ -33,23 +34,35 @@ def _branch_dates() -> dict[str, str]:
     return dates
 
 
+def _kept_branches(head_branch: str) -> set[str]:
+    """Branches sweep never offers to delete.
+
+    The head branch, the configured trunk (which can look merged into the head
+    branch) and the checked-out branch.
+    """
+    keep = {head_branch}
+    trunk = get_configured_trunk()
+    if trunk:
+        keep.add(trunk)
+    try:
+        keep.add(get_current_branch())
+    except GitError:
+        pass
+    return keep
+
+
 def _get_merged_branches(head_branch: str) -> list[dict]:
     """Get branches fully merged into head_branch."""
     merged = sorted(get_merged_branches(head_branch))
     if not merged:
         return []
 
-    current = ""
-    try:
-        current = get_current_branch()
-    except GitError:
-        pass
-
+    keep = _kept_branches(head_branch)
     dates = _branch_dates()
     return [
         {"name": name, "date": dates.get(name, "unknown")}
         for name in merged
-        if name not in (head_branch, current)
+        if name not in keep
     ]
 
 
@@ -59,16 +72,11 @@ def _get_squash_merged_branches(head_branch: str, already_merged: set[str]) -> l
     if not output:
         return []
 
-    current = ""
-    try:
-        current = get_current_branch()
-    except GitError:
-        pass
-
+    keep = _kept_branches(head_branch)
     candidates = []
     for line in output.splitlines():
         name = line.strip()[len("refs/heads/"):]
-        if not name or name == head_branch or name == current or name in already_merged:
+        if not name or name in keep or name in already_merged:
             continue
 
         # Use git cherry to check if all commits have equivalents on head

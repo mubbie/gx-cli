@@ -32,6 +32,12 @@ func runSweep(cmd *cobra.Command, args []string) error {
 	yes, _ := cmd.Flags().GetBool("yes")
 	head := git.HeadBranch()
 	current, _ := git.CurrentBranch()
+	// Never offered for deletion: the head branch, the configured trunk
+	// (which can look merged into the head branch) and the checked-out branch.
+	keep := map[string]bool{head: true, current: true}
+	if trunk := stack.ConfiguredTrunk(); trunk != "" {
+		keep[trunk] = true
+	}
 
 	fmt.Println()
 	sp := ui.StartSpinner("Scanning for cleanup opportunities...")
@@ -40,7 +46,7 @@ func runSweep(cmd *cobra.Command, args []string) error {
 	mergedMap := git.MergedBranches(head)
 	var merged []string
 	for name := range mergedMap {
-		if name != head && name != current {
+		if !keep[name] {
 			merged = append(merged, name)
 		}
 	}
@@ -54,7 +60,7 @@ func runSweep(cmd *cobra.Command, args []string) error {
 	var squashMerged []string
 	for _, line := range strings.Split(allOut, "\n") {
 		name := strings.TrimPrefix(strings.TrimSpace(line), "refs/heads/")
-		if name == "" || name == head || name == current || mergedSet[name] {
+		if name == "" || keep[name] || mergedSet[name] {
 			continue
 		}
 		cherry := git.RunUnchecked("cherry", "refs/heads/"+head, "refs/heads/"+name)

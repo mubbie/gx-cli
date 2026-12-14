@@ -396,3 +396,16 @@ func ConfigExists() bool {
 	_, err = os.Stat(path)
 	return err == nil
 }
+
+// ConfiguredTrunk returns the trunk recorded by gx init (--trunk), or "" when
+// there is no readable stack config.
+func ConfiguredTrunk() string {
+	if !ConfigExists() {
+		return ""
+	}
+	cfg, err := Load()
+	if err != nil {
+		return ""
+	}
+	return cfg.Meta.MainBranch
+}

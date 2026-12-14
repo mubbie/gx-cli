@@ -27,6 +27,7 @@ from gx.utils.git import (
     run_git,
     time_ago,
 )
+from gx.utils.stack import get_configured_trunk
 
 
 def _get_local_branches() -> list[str]:
@@ -195,6 +196,7 @@ def nuke(
         current = ""
 
     head_branch = get_head_branch()
+    trunk = get_configured_trunk()
 
     # Safety checks
     for branch in branches:
@@ -203,6 +205,11 @@ def nuke(
             raise typer.Exit(1)
         if branch == head_branch:
             print_error(f"Cannot nuke '{head_branch}': it's the HEAD branch. This is blocked for safety.")
+            raise typer.Exit(1)
+        if branch == trunk:
+            print_error(
+                f"Cannot nuke '{branch}': it's the stack's trunk (gx init --trunk). This is blocked for safety."
+            )
             raise typer.Exit(1)
 
     # Gather info

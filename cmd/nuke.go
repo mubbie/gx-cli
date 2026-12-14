@@ -54,6 +54,7 @@ func runNuke(cmd *cobra.Command, args []string) error {
 
 	current, _ := git.CurrentBranch()
 	head := git.HeadBranch()
+	trunk := stack.ConfiguredTrunk()
 
 	for _, b := range branches {
 		if b == current {
@@ -62,6 +63,10 @@ func runNuke(cmd *cobra.Command, args []string) error {
 		}
 		if b == head {
 			ui.PrintError(fmt.Sprintf("Cannot nuke '%s': it's the HEAD branch. Blocked for safety.", b))
+			return nil
+		}
+		if b == trunk {
+			ui.PrintError(fmt.Sprintf("Cannot nuke '%s': it's the stack's trunk (gx init --trunk). Blocked for safety.", b))
 			return nil
 		}
 	}
