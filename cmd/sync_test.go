@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/spf13/pflag"
 )
 
 func gitT(t *testing.T, dir string, args ...string) string {
@@ -36,8 +38,25 @@ func runGx(t *testing.T, dir string, args ...string) error {
 		t.Fatal(err)
 	}
 	defer os.Chdir(orig)
+	resetFlags()
 	rootCmd.SetArgs(args)
 	return rootCmd.Execute()
+}
+
+// resetFlags restores every flag to its default. Cobra keeps parsed flag
+// values on the command objects, so without this one in-process run would
+// leak flags (like --no-fetch) into the next.
+func resetFlags() {
+	for _, c := range rootCmd.Commands() {
+		c.Flags().VisitAll(func(f *pflag.Flag) {
+			if sv, ok := f.Value.(pflag.SliceValue); ok {
+				sv.Replace(nil)
+			} else {
+				f.Value.Set(f.DefValue)
+			}
+			f.Changed = false
+		})
+	}
 }
 
 // Regression for issue #4: syncing onto a root branch that is behind origin

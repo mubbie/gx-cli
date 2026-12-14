@@ -1,0 +1,616 @@
+"""Differential tests: run the Go and Python CLIs on identical repos.
+
+Each scenario builds the same repository twice (commit dates are pinned, so
+both copies have identical SHAs), runs one gx command with each
+implementation, and compares the resulting state: exit status, every ref in
+the work repo and in its origin, HEAD, the stack config, the worktree status
+and any rebase/merge left in progress. Some scenarios also assert the correct
+end state, so a bug shared by both implementations still fails.
+
+The Go binary is taken from GX_GO_BIN; without it the module is skipped:
+
+    go build -o /tmp/gx-go . && GX_GO_BIN=/tmp/gx-go python -m pytest tests/test_parity.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import pytest
+
+GO_BIN = os.environ.get("GX_GO_BIN", "")
+SRC_DIR = Path(__file__).resolve().parent.parent / "src"
+
+pytestmark = pytest.mark.skipif(not GO_BIN, reason="GX_GO_BIN not set (path to a built Go gx binary)")
+
+DATE = "2026-01-01T00:00:00+0000"
+
+
+def _env(home: Path) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    gitconfig = home / ".gitconfig"
+    if not gitconfig.exists():
+        home.mkdir(parents=True, exist_ok=True)
+        gitconfig.write_text("[user]\n\tname = Parity\n\temail = parity@example.com\n[init]\n\tdefaultBranch = main\n")
+    env.update({
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "GIT_CONFIG_GLOBAL": str(gitconfig),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_DATE": DATE,
+        "GIT_COMMITTER_DATE": DATE,
+        "GIT_EDITOR": "true",
+        "GIT_TERMINAL_PROMPT": "0",
+        "NO_COLOR": "1",
+        "TERM": "dumb",
+        "PYTHONPATH": str(SRC_DIR),
+        "PYTHONIOENCODING": "utf-8",
+    })
+    return env
+
+
+class Repo:
+    """A scratch work repo with a bare origin, built identically for both CLIs."""
+
+    def __init__(self, base: Path) -> None:
+        self.base = base
+        self.origin = base / "origin.git"
+        self.work = base / "work"
+        self.env = _env(base / "home")
+
+    def git(self, *args: str, cwd: Path | None = None, check: bool = True, strip: bool = True) -> str:
+        r = subprocess.run(
+            ["git", *args], cwd=cwd or self.work, env=self.env,
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        if check and r.returncode != 0:
+            raise RuntimeError(f"git {' '.join(args)}: {r.stderr}")
+        return r.stdout.strip() if strip else r.stdout.rstrip("\n")
+
+    def init(self, with_origin: bool = True) -> "Repo":
+        self.base.mkdir(parents=True, exist_ok=True)
+        if with_origin:
+            self.git("init", "-q", "--bare", "-b", "main", str(self.origin), cwd=self.base)
+            self.git("clone", "-q", str(self.origin), str(self.work), cwd=self.base)
+        else:
+            self.work.mkdir()
+            self.git("init", "-q", "-b", "main")
+        self.commit("base", "README.md")
+        if with_origin:
+            self.git("push", "-q", "-u", "origin", "main")
+        return self
+
+    def write(self, path: str, content: str) -> None:
+        p = self.work / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+
+    def commit(self, msg: str, path: str | None = None, content: str | None = None) -> None:
+        path = path or f"{msg}.txt"
+        self.write(path, content if content is not None else f"{msg}\n")
+        self.git("add", "--", path)
+        self.git("commit", "-q", "-m", msg)
+
+    def branch(self, name: str, parent: str, *commits: str) -> None:
+        self.git("checkout", "-q", "-b", name, parent)
+        for c in commits:
+            self.commit(c)
+
+    def stack(self, rel: dict[str, str]) -> None:
+        """Write stack.json recording child -> parent with the parents' current heads."""
+        branches = {
+            child: {"parent": parent, "parent_head": self.git("rev-parse", parent)}
+            for child, parent in rel.items()
+        }
+        d = self.work / ".git" / "gx"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "stack.json").write_text(json.dumps({"branches": branches, "metadata": {"main_branch": "main"}}))
+
+    def push(self, *branches: str) -> None:
+        self.git("push", "-q", "origin", *branches)
+
+    def subjects(self, rev: str, base: str = "") -> list[str]:
+        rng = f"{base}..{rev}" if base else rev
+        out = self.git("log", "--format=%s", rng)
+        return out.splitlines() if out else []
+
+    def snapshot(self) -> dict:
+        snap: dict = {}
+        snap["refs"] = self.git("for-each-ref", "--format=%(refname) %(objectname)")
+        snap["head"] = self.git("symbolic-ref", "-q", "HEAD", check=False) or self.git("rev-parse", "HEAD", check=False)
+        if self.origin.exists():
+            snap["origin_refs"] = self.git("for-each-ref", "--format=%(refname) %(objectname)", cwd=self.origin)
+        snap["status"] = self.git("status", "--porcelain=v1", "-uall", strip=False)
+        gitdir = self.work / ".git"
+        snap["in_progress"] = sorted(
+            n for n in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD") if (gitdir / n).exists()
+        )
+        cfg = gitdir / "gx" / "stack.json"
+        if cfg.exists():
+            data = json.loads(cfg.read_text())
+            snap["stack"] = {
+                k: {"parent": v.get("parent"), "parent_head": v.get("parent_head")}
+                for k, v in data.get("branches", {}).items()
+            }
+        hist = gitdir / "gx" / "undo_history.json"
+        if hist.exists():
+            entries = json.loads(hist.read_text()).get("entries", [])
+            snap["undo"] = [
+                (e.get("action_detected"), e.get("pre_state_ref"), e.get("post_state_ref"), e.get("undone"))
+                for e in entries
+            ]
+        return snap
+
+
+@dataclass
+class Result:
+    repo: Repo
+    code: int
+    out: str
+    snap: dict = field(default_factory=dict)
+
+
+def run_gx(impl: str, repo: Repo, args: list[str], stdin: str = "", snapshot: bool = True) -> Result:
+    cmd = [GO_BIN] if impl == "go" else [sys.executable, "-m", "gx.main"]
+    r = subprocess.run(
+        cmd + args, cwd=repo.work, env=repo.env, input=stdin,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+    )
+    return Result(repo, r.returncode, r.stdout + r.stderr, repo.snapshot() if snapshot else {})
+
+
+def both(tmp_path: Path, setup: Callable[[Repo], None], args: list[str], stdin: str = "",
+         with_origin: bool = True) -> tuple[Result, Result]:
+    results = []
+    for impl in ("go", "py"):
+        repo = Repo(tmp_path / impl).init(with_origin=with_origin)
+        setup(repo)
+        results.append(run_gx(impl, repo, args, stdin))
+    go, py = results
+    assert (go.code == 0) == (py.code == 0), (
+        f"exit status differs: go={go.code} py={py.code}\n--- go ---\n{go.out}\n--- py ---\n{py.out}"
+    )
+    for key in sorted(set(go.snap) | set(py.snap)):
+        assert go.snap.get(key) == py.snap.get(key), (
+            f"{key} differs after gx {' '.join(args)}\ngo: {go.snap.get(key)}\npy: {py.snap.get(key)}"
+            f"\n--- go ---\n{go.out}\n--- py ---\n{py.out}"
+        )
+    return go, py
+
+
+# ---------------------------------------------------------------------------
+# Stack builders
+# ---------------------------------------------------------------------------
+
+def linear_stack(r: Repo) -> None:
+    r.branch("A", "main", "a1")
+    r.branch("B", "A", "b1")
+    r.stack({"A": "main", "B": "A"})
+    r.push("A", "B")
+    r.git("checkout", "-q", "main")
+    r.commit("m2")
+    r.push("main")
+    r.git("checkout", "-q", "B")
+
+
+def sibling_stack(r: Repo) -> None:
+    r.branch("A", "main", "a1")
+    r.branch("B", "A", "b1")
+    r.branch("C", "A", "c1")
+    r.stack({"A": "main", "B": "A", "C": "A"})
+    r.push("A", "B", "C")
+    r.git("checkout", "-q", "main")
+    r.commit("m2")
+    r.push("main")
+    r.git("checkout", "-q", "A")
+
+
+# ---------------------------------------------------------------------------
+# sync
+# ---------------------------------------------------------------------------
+
+def test_sync_linear(tmp_path):
+    go, _ = both(tmp_path, linear_stack, ["sync"])
+    assert go.code == 0
+    r = go.repo
+    assert r.subjects("B", "main") == ["b1", "a1"]
+    assert r.git("merge-base", "--is-ancestor", "main", "A", check=False) == ""
+    assert r.git("rev-parse", "B") == r.git("rev-parse", "refs/remotes/origin/B")
+    assert r.snapshot()["head"] == "refs/heads/B"
+
+
+def test_sync_siblings_rebases_each_branch_onto_its_own_parent(tmp_path):
+    go, _ = both(tmp_path, sibling_stack, ["sync"])
+    assert go.code == 0
+    r = go.repo
+    assert r.subjects("A", "main") == ["a1"]
+    assert r.subjects("B", "main") == ["b1", "a1"]
+    # C is a sibling of B: it must not pick up B's commits.
+    assert r.subjects("C", "main") == ["c1", "a1"]
+    stack = r.snapshot()["stack"]
+    assert stack["C"]["parent_head"] == r.git("rev-parse", "A")
+    assert stack["B"]["parent_head"] == r.git("rev-parse", "A")
+    assert r.git("rev-parse", "C") == r.git("rev-parse", "C", cwd=r.origin)
+
+
+def test_sync_conflict_leaves_recoverable_rebase(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("A", "main")
+        r.commit("a1", "shared.txt", "from A\n")
+        r.branch("B", "A", "b1")
+        r.stack({"A": "main", "B": "A"})
+        r.push("A", "B")
+        r.git("checkout", "-q", "main")
+        r.commit("m2", "shared.txt", "from main\n")
+        r.push("main")
+        r.git("checkout", "-q", "B")
+
+    go, py = both(tmp_path, setup, ["sync"])
+    assert go.code != 0
+    assert go.snap["in_progress"] == ["rebase-merge"]
+    # Nothing was pushed while the rebase is unresolved.
+    assert go.repo.git("rev-parse", "A", cwd=go.repo.origin) == go.repo.git("rev-parse", "refs/remotes/origin/A")
+    # gx undo aborts the rebase and restores every branch.
+    for res, impl in ((go, "go"), (py, "py")):
+        before = res.repo.git("rev-parse", "refs/remotes/origin/B")
+        undo = run_gx(impl, res.repo, ["undo"], "y\n")
+        assert undo.code == 0, undo.out
+        assert undo.snap["in_progress"] == []
+        assert res.repo.git("rev-parse", "B") == before
+        assert undo.snap["status"] == ""
+
+
+def test_sync_refuses_stale_root(tmp_path):
+    def setup(r: Repo) -> None:
+        linear_stack(r)
+        # Someone else lands a commit on main.
+        other = r.base / "other"
+        r.git("clone", "-q", str(r.origin), str(other), cwd=r.base)
+        (other / "o.txt").write_text("o\n")
+        r.git("add", "o.txt", cwd=other)
+        r.git("commit", "-q", "-m", "upstream", cwd=other)
+        r.git("push", "-q", "origin", "main", cwd=other)
+
+    go, _ = both(tmp_path, setup, ["sync"])
+    assert go.code != 0
+
+
+def test_sync_refuses_dirty_tree(tmp_path):
+    def setup(r: Repo) -> None:
+        linear_stack(r)
+        r.write("b1.txt", "edited\n")
+
+    go, _ = both(tmp_path, setup, ["sync"])
+    assert go.code != 0
+    assert go.snap["status"] == " M b1.txt"
+
+
+def test_sync_dry_run_changes_nothing(tmp_path):
+    go, _ = both(tmp_path, sibling_stack, ["sync", "--dry-run"])
+    assert go.code == 0
+
+
+def test_sync_explicit_branches(tmp_path):
+    both(tmp_path, linear_stack, ["sync", "main", "A", "B"])
+
+
+# ---------------------------------------------------------------------------
+# stack / navigation / parent
+# ---------------------------------------------------------------------------
+
+def test_stack_creates_branch(tmp_path):
+    go, _ = both(tmp_path, lambda r: None, ["stack", "feat/one", "main"])
+    assert go.code == 0
+    assert go.snap["stack"]["feat/one"]["parent"] == "main"
+
+
+@pytest.mark.parametrize("args", [["stack", "main", "main"], ["stack", "x", "nope"]])
+def test_stack_errors(tmp_path, args):
+    go, _ = both(tmp_path, lambda r: None, args)
+    assert go.code != 0
+
+
+@pytest.mark.parametrize("cmd", ["up", "down", "top", "bottom"])
+def test_navigation(tmp_path, cmd):
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.branch("B", "A", "b1")
+        r.branch("C", "B", "c1")
+        r.stack({"A": "main", "B": "A", "C": "B"})
+        r.git("checkout", "-q", "B")
+
+    both(tmp_path, setup, [cmd])
+
+
+def test_down_never_checks_out_a_path(tmp_path):
+    """A deleted parent named like a directory must not clobber uncommitted work."""
+    def setup(r: Repo) -> None:
+        r.commit("guide", "docs/guide.md", "v1\n")
+        r.branch("docs", "main")
+        r.branch("feature", "docs", "f1")
+        r.stack({"docs": "main", "feature": "docs"})
+        r.git("branch", "-q", "-D", "docs")
+        r.write("docs/guide.md", "unsaved work\n")
+
+    go, py = both(tmp_path, setup, ["down"])
+    assert go.code != 0
+    for res in (go, py):
+        assert (res.repo.work / "docs" / "guide.md").read_text() == "unsaved work\n"
+
+
+def test_parent(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.stack({"A": "main"})
+
+    go, py = both(tmp_path, setup, ["parent"])
+    assert go.out.strip() == py.out.strip() == "main"
+
+
+def test_parent_on_trunk_fails(tmp_path):
+    go, _ = both(tmp_path, lambda r: None, ["parent"])
+    assert go.code != 0
+
+
+# ---------------------------------------------------------------------------
+# nuke / sweep
+# ---------------------------------------------------------------------------
+
+def test_nuke_merged_branch(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("done", "main", "d1")
+        r.push("done")
+        r.git("checkout", "-q", "main")
+        r.git("merge", "-q", "--ff-only", "done")
+
+    go, _ = both(tmp_path, setup, ["nuke", "done", "--yes"])
+    assert go.code == 0
+    assert "refs/heads/done" not in go.snap["refs"]
+    assert "refs/heads/done" not in go.snap["origin_refs"]
+
+
+def test_nuke_unmerged_needs_confirmation(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("wip", "main", "w1")
+        r.git("checkout", "-q", "main")
+
+    go, _ = both(tmp_path, setup, ["nuke", "wip", "--yes"], stdin="n\n")
+    assert "refs/heads/wip" in go.snap["refs"]
+
+
+def test_nuke_local_only(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("wip", "main", "w1")
+        r.push("wip")
+        r.git("checkout", "-q", "main")
+
+    go, _ = both(tmp_path, setup, ["nuke", "wip", "--local"], stdin="y\n")
+    assert "refs/heads/wip" in go.snap["origin_refs"]
+
+
+def test_nuke_reparents_children(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.branch("B", "A", "b1")
+        r.stack({"A": "main", "B": "A"})
+        r.git("checkout", "-q", "main")
+
+    both(tmp_path, setup, ["nuke", "A", "--local"], stdin="y\n")
+
+
+@pytest.mark.parametrize("target", ["main", "cur", "missing"])
+def test_nuke_refusals(tmp_path, target):
+    def setup(r: Repo) -> None:
+        r.branch("cur", "main", "c1")
+
+    go, _ = both(tmp_path, setup, ["nuke", target, "--yes"])
+    assert go.code != 0
+
+
+def test_sweep_deletes_merged(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("merged", "main", "x1")
+        r.branch("open", "main", "y1")
+        r.git("checkout", "-q", "main")
+        r.git("merge", "-q", "--ff-only", "merged")
+
+    go, _ = both(tmp_path, setup, ["sweep", "--yes"])
+    assert "refs/heads/merged" not in go.snap["refs"]
+    assert "refs/heads/open" in go.snap["refs"]
+
+
+# ---------------------------------------------------------------------------
+# undo / redo / oops
+# ---------------------------------------------------------------------------
+
+def test_undo_commit_and_redo(tmp_path):
+    def setup(r: Repo) -> None:
+        r.commit("c2")
+
+    go, py = both(tmp_path, setup, ["undo"], stdin="y\n")
+    assert go.code == 0
+    assert go.snap["status"] == "A  c2.txt"
+    for res, impl in ((go, "go"), (py, "py")):
+        redo = run_gx(impl, res.repo, ["redo"], stdin="y\ny\n")
+        assert redo.code == 0, redo.out
+        assert res.repo.subjects("HEAD")[0] == "c2"
+        assert redo.snap["status"] == ""
+    assert go.repo.snapshot()["refs"] == py.repo.snapshot()["refs"]
+
+
+def test_undo_stage_and_redo_restores_exact_index(tmp_path):
+    def setup(r: Repo) -> None:
+        r.write("staged.txt", "s\n")
+        r.write("untracked.txt", "u\n")
+        r.git("add", "staged.txt")
+
+    go, py = both(tmp_path, setup, ["undo"], stdin="y\n")
+    for res, impl in ((go, "go"), (py, "py")):
+        redo = run_gx(impl, res.repo, ["redo"], stdin="y\ny\n")
+        assert redo.code == 0, redo.out
+        assert redo.snap["status"].splitlines() == ["A  staged.txt", "?? untracked.txt"]
+
+
+def test_undo_after_checkout_uses_current_branch_reflog(tmp_path):
+    """An amend on main followed by a checkout must not reset feat to main's commits."""
+    def setup(r: Repo) -> None:
+        r.branch("feat", "main", "on-feat")
+        r.git("checkout", "-q", "main")
+        r.commit("two")
+        r.git("commit", "-q", "--amend", "-m", "two-amended")
+        r.git("checkout", "-q", "feat")
+
+    go, _ = both(tmp_path, setup, ["undo"], stdin="y\n")
+    r = go.repo
+    # The newest action on feat is its own commit, so that is what gets undone.
+    assert r.subjects("feat") == ["base"]
+    assert go.snap["status"] == "A  on-feat.txt"
+    assert r.subjects("main") == ["two-amended", "base"]
+
+
+def test_undo_amend(tmp_path):
+    def setup(r: Repo) -> None:
+        r.commit("two")
+        r.git("commit", "-q", "--amend", "-m", "two-amended")
+
+    go, _ = both(tmp_path, setup, ["undo"], stdin="y\n")
+    assert go.repo.subjects("HEAD") == ["two", "base"]
+
+
+def test_undo_merge_commit_keeps_uncommitted_work(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("side", "main", "s1")
+        r.git("checkout", "-q", "main")
+        r.commit("m1")
+        r.git("merge", "-q", "--no-ff", "-m", "merge side", "side")
+        r.write("README.md", "local edit\n")
+
+    go, py = both(tmp_path, setup, ["undo"], stdin="y\n")
+    for res in (go, py):
+        assert (res.repo.work / "README.md").read_text() == "local edit\n"
+    assert go.repo.subjects("HEAD")[0] == "m1"
+
+
+def test_undo_merge_conflict(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("side", "main")
+        r.commit("s", "f.txt", "side\n")
+        r.git("checkout", "-q", "main")
+        r.commit("m", "f.txt", "main\n")
+        r.git("merge", "side", check=False)
+
+    go, _ = both(tmp_path, setup, ["undo"], stdin="y\n")
+    assert go.snap["in_progress"] == []
+    assert go.snap["status"] == ""
+
+
+def test_undo_initial_commit_is_refused(tmp_path):
+    go, _ = both(tmp_path, lambda r: None, ["undo"], stdin="y\n", with_origin=False)
+    assert go.repo.subjects("HEAD") == ["base"]
+
+
+def test_redo_without_history(tmp_path):
+    both(tmp_path, lambda r: None, ["redo"], stdin="y\n")
+
+
+def test_oops_message(tmp_path):
+    def setup(r: Repo) -> None:
+        r.commit("typo")
+
+    go, _ = both(tmp_path, setup, ["oops", "-m", "fixed"], stdin="y\n", with_origin=False)
+    assert go.repo.subjects("HEAD")[0] == "fixed"
+
+
+def test_oops_refuses_pushed_commit(tmp_path):
+    go, _ = both(tmp_path, lambda r: None, ["oops", "-m", "rewrite"], stdin="y\n")
+    assert go.code != 0
+    assert go.repo.subjects("HEAD") == ["base"]
+
+
+# ---------------------------------------------------------------------------
+# retarget / init / errors
+# ---------------------------------------------------------------------------
+
+def test_retarget(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.branch("B", "A", "b1")
+        r.stack({"A": "main", "B": "A"})
+        r.push("A", "B")
+        r.git("checkout", "-q", "B")
+
+    go, _ = both(tmp_path, setup, ["retarget", "B", "main"], stdin="y\n")
+    assert go.repo.subjects("B", "main") == ["b1"]
+
+
+def test_init(tmp_path):
+    go, _ = both(tmp_path, lambda r: None, ["init"])
+    assert go.code == 0
+
+
+@pytest.mark.parametrize("args", [
+    ["sync"], ["stack", "a", "main"], ["undo"], ["nuke", "x", "--yes"], ["up"], ["graph"], ["init"],
+    ["retarget", "a", "b"], ["sweep", "--yes"], ["parent"],
+])
+def test_outside_a_repo_fails(tmp_path, args):
+    for impl in ("go", "py"):
+        repo = Repo(tmp_path / impl)
+        repo.work.mkdir(parents=True)
+        res = run_gx(impl, repo, args, "y\n", snapshot=False)
+        assert res.code != 0, f"{impl} gx {' '.join(args)} exited 0 outside a repo:\n{res.out}"
+
+
+@pytest.mark.parametrize("args", [["up"], ["down"], ["stack", "x", "main"], ["sync"]])
+def test_detached_head(tmp_path, args):
+    def setup(r: Repo) -> None:
+        r.git("checkout", "-q", "--detach")
+
+    both(tmp_path, setup, args)
+
+
+# ---------------------------------------------------------------------------
+# unusual branch names
+# ---------------------------------------------------------------------------
+
+def test_sync_unicode_and_slash_names(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("feat/ünïcødé", "main", "u1")
+        r.branch("fix/a.b-c_d", "feat/ünïcødé", "d1")
+        r.stack({"feat/ünïcødé": "main", "fix/a.b-c_d": "feat/ünïcødé"})
+        r.push("feat/ünïcødé", "fix/a.b-c_d")
+        r.git("checkout", "-q", "main")
+        r.commit("m2")
+        r.push("main")
+        r.git("checkout", "-q", "fix/a.b-c_d")
+
+    go, _ = both(tmp_path, setup, ["sync"])
+    assert go.code == 0
+    assert go.repo.subjects("fix/a.b-c_d", "main") == ["d1", "u1"]
+
+
+def test_stack_unicode_name(tmp_path):
+    go, _ = both(tmp_path, lambda r: None, ["stack", "feat/日本語", "main"])
+    assert go.snap["stack"]["feat/日本語"]["parent"] == "main"
+
+
+def test_nuke_glob(tmp_path):
+    def setup(r: Repo) -> None:
+        for name in ("tmp/one", "tmp/two"):
+            r.branch(name, "main")
+        r.branch("keep", "main", "k1")
+        r.git("checkout", "-q", "main")
+
+    go, _ = both(tmp_path, setup, ["nuke", "tmp/*", "--yes"])
+    assert "refs/heads/tmp/one" not in go.snap["refs"]
+    assert "refs/heads/keep" in go.snap["refs"]
+
+
+def test_nuke_option_like_name_is_not_passed_to_git(tmp_path):
+    go, _ = both(tmp_path, lambda r: None, ["nuke", "--yes", "--", "--all"])
+    assert go.code != 0
