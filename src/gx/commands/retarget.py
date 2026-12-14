@@ -21,11 +21,18 @@ from gx.utils.git import (
     GitError,
     branch_exists,
     ensure_git_repo,
+    force_push_branches,
     get_current_branch,
     is_clean_working_tree,
     run_git,
 )
-from gx.utils.stack import get_parent, get_parent_head, record_relationship
+from gx.utils.stack import (
+    get_descendants,
+    get_parent,
+    get_parent_head,
+    record_relationship,
+    update_parent_head,
+)
 
 
 def retarget(
@@ -61,6 +68,13 @@ def retarget(
         print_error(f"Target branch '{new_target}' does not exist.")
         raise typer.Exit(1)
 
+    if new_target == branch:
+        print_error("A branch can't be retargeted onto itself.")
+        raise typer.Exit(1)
+    if new_target in get_descendants(branch):
+        print_error(f"{new_target} is stacked on {branch}. Retargeting onto it would create a cycle.")
+        raise typer.Exit(1)
+
     # Find old parent: prefer stored parent_head (exact SHA) for --onto
     old_parent = get_parent(branch)
     old_parent_ref = get_parent_head(branch) or old_parent
@@ -87,8 +101,7 @@ def retarget(
     console.print()
 
     if dry_run:
-        # Determine the remote ref to use
-        remote_target = f"origin/{new_target}" if branch_exists(new_target, remote=True) else new_target
+        remote_target = _retarget_base(new_target)
         print_dry_run([
             f"Would retarget {branch}:",
             f"  Current parent: {old_parent}",
@@ -118,50 +131,49 @@ def retarget(
     except GitError:
         pass
 
-    # Determine remote ref
-    remote_target = f"origin/{new_target}" if branch_exists(new_target, remote=True) else new_target
+    remote_target = _retarget_base(new_target)
 
     # Rebase with --onto
     console.print(f"  Rebasing {branch} onto {remote_target} (using --onto)...")
-    try:
-        result = subprocess.run(
-            ["git", "rebase", "--onto", remote_target, old_parent_ref, branch],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-        )
-        if result.returncode != 0:
-            print_error("Rebase conflict encountered")
-            console.print()
-            try:
-                conflicts = run_git(["diff", "--name-only", "--diff-filter=U"], check=False)
-                if conflicts:
-                    console.print("  Conflicting files:")
-                    for f in conflicts.splitlines():
-                        console.print(f"    {f}")
-                    console.print()
-            except GitError:
-                pass
-            console.print("  To resolve:")
-            console.print("    1. Fix the conflicts")
-            console.print("    2. Run: git add . && git rebase --continue")
-            console.print(f"    3. Run: gx retarget {branch} {new_target}")
-            raise typer.Exit(1)
-    except subprocess.TimeoutExpired:
-        print_error("Rebase timed out.")
+    # No timeout: killing a rebase half-way leaves the repo mid-operation.
+    result = subprocess.run(
+        ["git", "rebase", "--onto", remote_target, old_parent_ref, branch],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        print_error("Rebase conflict encountered")
+        console.print()
+        try:
+            conflicts = run_git(["diff", "--name-only", "--diff-filter=U"], check=False)
+            if conflicts:
+                console.print("  Conflicting files:")
+                for f in conflicts.splitlines():
+                    console.print(f"    {f}")
+                console.print()
+        except GitError:
+            pass
+        console.print("  To resolve:")
+        console.print("    1. Fix the conflicts")
+        console.print("    2. Run: git add . && git rebase --continue")
+        console.print(f"    3. Run: gx retarget {branch} {new_target}")
         raise typer.Exit(1)
 
     # Push
-    try:
-        run_git(["push", "--force-with-lease", "origin", branch])
+    push_error = force_push_branches([branch]).get(branch)
+    if push_error is None:
         print_success(f"Rebased and pushed {branch}")
-    except GitError as e:
-        print_warning(f"Rebased but failed to push: {e}")
+    else:
+        print_warning(f"Rebased but failed to push: {push_error}")
 
-    # Update stack config
+    # Update stack config. The branch now sits on remote_target, which may be origin/<target>.
     record_relationship(branch, new_target)
+    try:
+        update_parent_head(branch, run_git(["rev-parse", remote_target]))
+    except GitError:
+        pass
     console.print(f"  Stack config updated: {branch} -> {new_target} (was: {old_parent})")
 
     # Attempt auto-retarget via gh CLI
@@ -182,3 +194,19 @@ def retarget(
             print_warning(f"Could not auto-retarget PR. Retarget it manually to {new_target}.")
     else:
         print_warning(f"gh CLI not found. Remember to retarget the PR for {branch} to {new_target}.")
+
+
+def _retarget_base(target: str) -> str:
+    """What to rebase onto when retargeting.
+
+    origin/<target> when the local branch has nothing the remote lacks (so a
+    stale local trunk is not used), otherwise the local branch, so unpushed
+    commits of a stacked parent are kept.
+    """
+    if not branch_exists(target, remote=True):
+        return target
+    is_behind = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", f"refs/heads/{target}", f"refs/remotes/origin/{target}"],
+        capture_output=True,
+    ).returncode == 0
+    return f"origin/{target}" if is_behind else target

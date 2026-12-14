@@ -12,7 +12,6 @@ import typer
 
 from gx.utils.git import (
     GitError,
-    branch_exists,
     get_common_dir,
     get_current_branch,
     get_head_branch,
@@ -259,25 +258,40 @@ def topo_sort(branches_list: list[str]) -> list[str]:
     return result
 
 
-def remove_branch(branch: str) -> None:
-    """Remove a branch from config (both as child and parent)."""
-    config = load_stack_config()
+def _remove_from_config(config: dict, branch: str) -> None:
+    """Drop branch from config, re-parenting its children onto its parent."""
     branches = config["branches"]
-    branches.pop(branch, None)
+    entry = branches.pop(branch, None)
+    new_parent = entry["parent"] if entry else config.get("metadata", {}).get("main_branch", "")
     for child, meta in list(branches.items()):
-        if meta.get("parent") == branch:
+        if meta.get("parent") != branch:
+            continue
+        if not new_parent or new_parent in (child, branch):
             del branches[child]
+        else:
+            meta["parent"] = new_parent
+
+
+def remove_branch(branch: str) -> None:
+    """Remove a branch from the config.
+
+    Branches stacked on it are re-parented onto its parent, so deleting a
+    branch never drops the rest of its stack from the config.
+    """
+    config = load_stack_config()
+    _remove_from_config(config, branch)
     save_stack_config(config)
 
 
 def clean_deleted_branches() -> None:
-    """Remove entries for branches that no longer exist locally."""
+    """Remove entries for branches that no longer exist locally (re-parenting children)."""
     config = load_stack_config()
-    branches = config["branches"]
-    to_remove = [child for child in branches if not branch_exists(child)]
-    for branch in to_remove:
-        del branches[branch]
-    if to_remove:
+    output = run_git(["for-each-ref", "--format=%(refname)", "refs/heads/"], check=False)
+    existing = {ref[len("refs/heads/"):] for ref in output.splitlines() if ref.startswith("refs/heads/")}
+    gone = sorted(b for b in config["branches"] if b not in existing)
+    for branch in gone:
+        _remove_from_config(config, branch)
+    if gone:
         save_stack_config(config)
 
 

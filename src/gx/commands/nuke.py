@@ -196,18 +196,17 @@ def nuke(
             raise typer.Exit(0)
 
     # Warn about stack children
-    try:
-        from gx.utils.stack import get_children
-        for info in infos:
-            children = get_children(info["name"])
-            if children:
-                child_list = ", ".join(children)
-                print_warning(
-                    f"{info['name']} has {len(children)} dependent branch(es) "
-                    f"in your stack ({child_list}). They will become orphaned."
-                )
-    except ImportError:
-        pass
+    from gx.utils.stack import get_children, get_parent, remove_branch
+
+    for info in infos:
+        children = get_children(info["name"])
+        if children:
+            child_list = ", ".join(sorted(children))
+            new_parent = get_parent(info["name"]) or head_branch
+            print_warning(
+                f"{info['name']} has {len(children)} dependent branch(es) "
+                f"in your stack ({child_list}). They will be re-parented onto {new_parent}."
+            )
 
     # Delete
     for info in infos:
@@ -218,26 +217,26 @@ def nuke(
                 run_git(["branch", flag, name])
                 print_success(f"Deleted local branch {name}")
             except GitError as e:
+                # Keep the remote copy and the stack entry: the branch still exists.
                 print_error(f"Failed to delete local branch {name}: {e}")
+                continue
 
         if not local and info["remote"]:
-            try:
-                run_git(["branch", "-dr", f"origin/{name}"], check=False)
-                print_success(f"Deleted remote tracking ref origin/{name}")
-            except GitError:
-                pass
+            # A successful push --delete also removes the tracking ref. Only drop
+            # the tracking ref by hand when the remote branch is already gone, so
+            # a failed push (offline, no permission) leaves it in place.
             try:
                 run_git(["push", "origin", "--delete", name])
                 print_success(f"Deleted remote branch origin/{name}")
             except GitError as e:
-                print_error(f"Failed to delete remote branch {name}: {e}")
+                if "remote ref does not exist" in str(e):
+                    run_git(["branch", "-dr", f"origin/{name}"], check=False)
+                    print_success(f"Deleted stale remote tracking ref origin/{name}")
+                else:
+                    print_error(f"Failed to delete remote branch {name}: {e}")
 
         # Clean up stack config
-        try:
-            from gx.utils.stack import remove_branch
-            remove_branch(name)
-        except ImportError:
-            pass
+        remove_branch(name)
 
 
 def _nuke_orphans(dry_run: bool, yes: bool) -> None:

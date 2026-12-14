@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/mubbie/gx-cli/internal/git"
@@ -275,38 +276,64 @@ func Descendants(branch string) []string {
 	return cfg.DescendantsOf(branch)
 }
 
-// RemoveBranch removes a branch from config (as child and parent).
+// RemoveBranch removes a branch from the config. Branches stacked on it are
+// re-parented onto its parent, so deleting a branch never drops the rest of
+// its stack from the config.
 func RemoveBranch(branch string) error {
 	cfg, err := Load()
 	if err != nil {
 		return err
 	}
-	delete(cfg.Branches, branch)
-	for name, meta := range cfg.Branches {
-		if meta.Parent == branch {
-			delete(cfg.Branches, name)
-		}
-	}
+	cfg.removeBranch(branch)
 	return cfg.Save()
 }
 
-// CleanDeleted removes entries for branches that no longer exist locally.
+func (c *Config) removeBranch(branch string) {
+	newParent := c.Meta.MainBranch
+	if meta, ok := c.Branches[branch]; ok {
+		newParent = meta.Parent
+	}
+	delete(c.Branches, branch)
+	for name, meta := range c.Branches {
+		if meta.Parent != branch {
+			continue
+		}
+		if newParent == "" || newParent == name || newParent == branch {
+			delete(c.Branches, name)
+		} else {
+			meta.Parent = newParent
+		}
+	}
+}
+
+// CleanDeleted removes entries for branches that no longer exist locally,
+// re-parenting their children (see RemoveBranch).
 func CleanDeleted() error {
 	cfg, err := Load()
 	if err != nil {
 		return err
 	}
-	changed := false
-	for name := range cfg.Branches {
-		if !git.BranchExists(name) {
-			delete(cfg.Branches, name)
-			changed = true
+	existing := make(map[string]bool)
+	out := git.RunUnchecked("for-each-ref", "--format=%(refname)", "refs/heads/")
+	for _, ref := range strings.Split(out, "\n") {
+		if name := strings.TrimPrefix(ref, "refs/heads/"); name != "" && name != ref {
+			existing[name] = true
 		}
 	}
-	if changed {
-		return cfg.Save()
+	var gone []string
+	for name := range cfg.Branches {
+		if !existing[name] {
+			gone = append(gone, name)
+		}
 	}
-	return nil
+	if len(gone) == 0 {
+		return nil
+	}
+	sort.Strings(gone)
+	for _, name := range gone {
+		cfg.removeBranch(name)
+	}
+	return cfg.Save()
 }
 
 // ConfigExists returns true if .git/gx/stack.json exists.

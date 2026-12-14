@@ -50,9 +50,25 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
+	if newTarget == branch {
+		ui.PrintError("A branch can't be retargeted onto itself.")
+		return nil
+	}
+	cfg, err := stack.Load()
+	if err != nil {
+		ui.PrintError(err.Error())
+		return nil
+	}
+	for _, d := range cfg.DescendantsOf(branch) {
+		if d == newTarget {
+			ui.PrintError(fmt.Sprintf("%s is stacked on %s. Retargeting onto it would create a cycle.", newTarget, branch))
+			return nil
+		}
+	}
+
 	// Find old parent
-	oldParent := stack.Parent(branch)
-	oldParentRef := stack.ParentHead(branch)
+	oldParent := cfg.ParentOf(branch)
+	oldParentRef := cfg.ParentHeadOf(branch)
 	if oldParentRef == "" {
 		oldParentRef = oldParent
 	}
@@ -79,10 +95,7 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 	fmt.Printf("  Old parent: %s\n", oldParent)
 	fmt.Printf("  New parent: %s\n\n", newTarget)
 
-	remoteTarget := newTarget
-	if git.RemoteBranchExists(newTarget) {
-		remoteTarget = "origin/" + newTarget
-	}
+	remoteTarget := retargetBase(newTarget)
 
 	if dryRun {
 		ui.PrintDryRun([]string{
@@ -113,24 +126,30 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 	// Fetch
 	fmt.Println("  Fetching latest from remote...")
 	git.Run("fetch", "origin")
+	remoteTarget = retargetBase(newTarget)
 
 	// Rebase
 	fmt.Printf("  Rebasing %s onto %s (using --onto)...\n", branch, remoteTarget)
-	_, err := git.RunCombined("rebase", "--onto", remoteTarget, oldParentRef, branch)
+	_, err = git.RunCombined("rebase", "--onto", remoteTarget, oldParentRef, branch)
 	if err != nil {
 		handleRebaseConflict([]string{branch})
 		fmt.Printf("    3. Run: gx retarget %s %s\n", branch, newTarget)
 		return nil
 	}
 	// Push
-	if _, err := git.Run("push", "--force-with-lease", "origin", branch); err != nil {
+	if err := git.ForcePushBranches("origin", []string{branch})[branch]; err != nil {
 		ui.PrintWarning(fmt.Sprintf("Rebased but failed to push: %s", err))
 	} else {
 		ui.PrintSuccess(fmt.Sprintf("Rebased and pushed %s", branch))
 	}
 
 	// Update config
-	stack.RecordRelationship(branch, newTarget)
+	if err := stack.RecordRelationship(branch, newTarget); err != nil {
+		ui.PrintWarning(fmt.Sprintf("Failed to update stack config: %s", err))
+	} else if base, err := git.Run("rev-parse", remoteTarget); err == nil {
+		// The branch now sits on remoteTarget, which may be origin/<target>.
+		stack.UpdateParentHead(branch, base)
+	}
 	fmt.Printf("  Stack config updated: %s -> %s (was: %s)\n", branch, newTarget, oldParent)
 
 	// Try auto-retarget PR via gh
@@ -141,4 +160,18 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 		ui.PrintWarning(fmt.Sprintf("Remember to retarget the PR for %s to %s.", branch, newTarget))
 	}
 	return nil
+}
+
+// retargetBase picks what to rebase onto: origin/<target> when the local
+// branch has nothing the remote lacks (so a stale local trunk is not used),
+// otherwise the local branch, so unpushed commits of a stacked parent are kept.
+func retargetBase(target string) string {
+	remote := "origin/" + target
+	if !git.RemoteBranchExists(target) {
+		return target
+	}
+	if _, err := git.Run("merge-base", "--is-ancestor", "refs/heads/"+target, "refs/remotes/"+remote); err == nil {
+		return remote
+	}
+	return target
 }
