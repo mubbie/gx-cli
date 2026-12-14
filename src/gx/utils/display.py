@@ -80,5 +80,6 @@ def print_table(headers: list[str], rows: list[list[str]], title: str | None = N
     for header in headers:
         table.add_column(header)
     for row in rows:
-        table.add_row(*row)
+        # Cells are data (commit messages, author names), never markup.
+        table.add_row(*(escape(cell) for cell in row))
     console.print(table)

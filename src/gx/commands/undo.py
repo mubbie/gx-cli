@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import typer
+from rich.markup import escape
 
 from gx.utils.config import UNDO_HISTORY_MAX_ENTRIES
 from gx.utils.display import (
@@ -227,10 +228,10 @@ def undo(
         raise typer.Exit(0)
 
     console.print()
-    console.print(f"[bold]Detected:[/bold] {state['description']}")
+    console.print(f"[bold]Detected:[/bold] {escape(state['description'])}")
     console.print()
-    console.print(f"  Action:  {state['action_msg']}")
-    console.print(f"  Command: {state['command']}")
+    console.print(f"  Action:  {state['action_msg']}", markup=False)
+    console.print(f"  Command: {state['command']}", markup=False)
 
     if dry_run:
         print_dry_run([
@@ -338,7 +339,7 @@ def redo() -> None:
             f"Cannot redo. The undo was made on {_describe_ref(recorded_ref)}, "
             f"but you are on {_describe_ref(current_ref)}."
         )
-        console.print(f"  Switch back to {_describe_ref(recorded_ref)} first.")
+        console.print(f"  Switch back to {_describe_ref(recorded_ref)} first.", markup=False)
         raise typer.Exit(1)
 
     current_head = _head_sha()
@@ -371,7 +372,7 @@ def redo() -> None:
         args = ["reset", "--soft", pre_ref]
 
     console.print()
-    console.print(f"[bold]Redoing:[/bold] {last_undo['description']}")
+    console.print(f"[bold]Redoing:[/bold] {escape(last_undo['description'])}")
 
     if not confirm_action("Proceed with redo?"):
         print_info("Cancelled.")

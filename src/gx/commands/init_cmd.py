@@ -32,7 +32,7 @@ def init(
         branch_count = len(config.get("branches", {}))
         console.print()
         print_info("gx is already initialized.")
-        console.print(f"  Trunk: {current_trunk}")
+        console.print(f"  Trunk: {current_trunk}", markup=False)
         console.print(f"  Tracked branches: {branch_count}")
         console.print("  Config: .git/gx/stack.json")
         console.print()
@@ -66,11 +66,11 @@ def init(
         save_stack_config(config)
         console.print()
         print_success("Initialized gx in this repo.")
-        console.print(f"  Trunk: {trunk}")
+        console.print(f"  Trunk: {trunk}", markup=False)
         console.print("  Stack config: .git/gx/stack.json")
         console.print()
         console.print("  Get started:")
-        console.print(f"    gx stack feature/my-thing {trunk}    Create your first stacked branch")
+        console.print(f"    gx stack feature/my-thing {trunk}    Create your first stacked branch", markup=False)
         console.print("    gx graph                          View your stack")
 
 

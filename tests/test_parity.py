@@ -830,6 +830,47 @@ def test_branch_named_like_an_option_as_an_argument(tmp_path, case):
             assert "Parity" in res.out, res.out
 
 
+MARKUP_MSG = "fix [/] and [WIP] bug [bold]x"
+
+
+@pytest.mark.parametrize("args", [
+    ["context"],
+    ["drift"],
+    ["oops", "-m", "new [/] msg", "--dry-run"],
+    ["who"],
+    ["who", "--", "[red]f.txt"],
+    ["handoff"],
+    ["recap", "--all", "--days", "3650"],
+    ["nuke", "feat"],
+    ["undo"],
+    ["shelf", "list"],
+])
+def test_text_that_looks_like_markup_is_printed_as_is(tmp_path, args):
+    # The Python version passed commit messages, author names and paths to
+    # Rich as markup: "[/]" crashed it with a MarkupError and "[WIP]" vanished.
+    def setup(r: Repo) -> None:
+        r.branch("feat", "main")
+        r.write("[red]f.txt", "f\n")
+        r.git("add", "--", "[red]f.txt")
+        r.git("-c", "user.name=[/]Eve [b]", "commit", "-q", "-m", MARKUP_MSG)
+        r.write("s.txt", "s\n")
+        r.git("add", "s.txt")
+        r.git("stash", "push", "-q", "-m", "[/] stash [WIP]")
+        if args[0] == "nuke":
+            r.git("checkout", "-q", "main")
+
+    go, py = both(tmp_path, setup, args, stdin="n\n")
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert "MarkupError" not in res.out and "Traceback" not in res.out, res.out
+    if args[0] in ("context", "drift", "oops", "handoff", "recap", "undo"):
+        assert MARKUP_MSG in py.out, py.out
+    if args[0] in ("who", "recap"):
+        assert "[/]Eve [b]" in py.out, py.out
+    if args[0] == "shelf":
+        assert "[/] stash [WIP]" in py.out, py.out
+
+
 def _locked_and_protected(r: Repo) -> None:
     """A merged branch checked out in another worktree, and a remote that refuses deletions."""
     r.branch("locked", "main")

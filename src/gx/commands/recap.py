@@ -7,6 +7,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 import typer
+from rich.markup import escape
 
 from gx.utils.config import DEFAULT_RECAP_DAYS, RECAP_MAX_COMMITS
 from gx.utils.display import console, print_error, print_info
@@ -156,7 +157,7 @@ def _recap_single_repo(author: str | None, days: int, all_authors: bool, limit: 
 
     console.print()
     day_label = f"{days} day{'s' if days != 1 else ''}"
-    console.print(f"[bold]{author_display} activity in the last {day_label} ({repo_name}):[/bold]")
+    console.print(f"[bold]{escape(author_display)} activity in the last {day_label} ({escape(repo_name)}):[/bold]")
     console.print()
 
     grouped = _group_by_date(commits)
@@ -168,14 +169,14 @@ def _recap_single_repo(author: str | None, days: int, all_authors: bool, limit: 
                 time_str = dt.strftime("%H:%M")
             except (ValueError, TypeError):
                 time_str = "     "
-            console.print(f"    [dim]{c['hash']}[/dim]  {time_str}  {c['message']}")
+            console.print(f"    [dim]{c['hash']}[/dim]  {time_str}  {escape(c['message'])}")
         console.print()
 
     diffstat = _get_diffstat(days, author)
     total_days = len(grouped)
     console.print(f"  {len(commits)} commits across {total_days} day{'s' if total_days != 1 else ''}")
     if diffstat:
-        console.print(f"  {diffstat}")
+        console.print(f"  {diffstat}", markup=False)
 
 
 def _recap_all_authors(days: int, limit: int) -> None:
@@ -222,20 +223,21 @@ def _recap_all_authors(days: int, limit: int) -> None:
         })
 
     console.print()
-    console.print(f"[bold]Team activity in the last {days} day{'s' if days != 1 else ''} ({repo_name}):[/bold]")
+    console.print(f"[bold]Team activity in the last {days} day{'s' if days != 1 else ''} ({escape(repo_name)}):[/bold]")
     console.print()
 
     total = 0
     for author_name, commits in by_author.items():
         display_name = "You" if author_name == current_user else author_name
-        console.print(f"  [bold]{display_name}[/bold] ({len(commits)} commit{'s' if len(commits) != 1 else ''}):")
+        plural = "s" if len(commits) != 1 else ""
+        console.print(f"  [bold]{escape(display_name)}[/bold] ({len(commits)} commit{plural}):")
         for c in commits:
             try:
                 dt = datetime.fromisoformat(c["date"].replace("Z", "+00:00"))
                 time_str = dt.strftime("%H:%M")
             except (ValueError, TypeError):
                 time_str = "     "
-            console.print(f"    [dim]{c['hash']}[/dim]  {time_str}  {c['message']}")
+            console.print(f"    [dim]{c['hash']}[/dim]  {time_str}  {escape(c['message'])}")
         console.print()
         total += len(commits)
 

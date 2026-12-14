@@ -65,7 +65,7 @@ def _get_latest_version() -> str | None:
 
 def update() -> None:
     """Update gx to the latest version."""
-    console.print(f"Current version: {__version__}")
+    console.print(f"Current version: {__version__}", markup=False)
 
     method = _detect_install_method()
 
@@ -98,7 +98,7 @@ def update() -> None:
         print_success(f"Already up to date (v{__version__}).")
         return
 
-    console.print(f"New version available: {latest}")
+    console.print(f"New version available: {latest}", markup=False)
     console.print()
 
     if method == "pipx":

@@ -8,6 +8,7 @@ import subprocess
 from dataclasses import dataclass
 
 import typer
+from rich.markup import escape
 
 from gx.utils.display import console, print_error, print_info
 from gx.utils.git import GitError, branch_ref, ensure_git_repo, get_current_branch, run_git, time_ago
@@ -142,7 +143,7 @@ def view() -> None:
 
 def _show_trunk_summary(trunk: str, branches: dict) -> None:
     console.print()
-    console.print(f"You're on [bold]{trunk}[/bold] (trunk).")
+    console.print(f"You're on [bold]{escape(trunk)}[/bold] (trunk).")
     console.print()
 
     # Find direct children of trunk
@@ -153,7 +154,7 @@ def _show_trunk_summary(trunk: str, branches: dict) -> None:
         console.print("  No stacked branches yet. Use `gx stack` to start.")
         return
 
-    console.print("Stacks branching from " + trunk + ":")
+    console.print("Stacks branching from " + trunk + ":", markup=False)
     for child in direct_children:
         # Count descendants
         chain = [child]
@@ -170,9 +171,9 @@ def _show_trunk_summary(trunk: str, branches: dict) -> None:
             current = kids[0]
 
         if len(chain) == 1:
-            console.print(f"  <- {child}")
+            console.print(f"  <- {child}", markup=False)
         else:
-            console.print(f"  <- {' -> '.join(chain)}   ({len(chain)} branches)")
+            console.print(f"  <- {' -> '.join(chain)}   ({len(chain)} branches)", markup=False)
 
     console.print()
     console.print("Use `gx graph` to see the full tree.")
@@ -182,14 +183,14 @@ def _show_untracked(current: str, trunk: str) -> None:
     console.print()
     print_info(f"Current branch ({current}) is not part of a stack.")
     ahead, behind = _get_ahead_behind(current, trunk)
-    console.print(f"  vs {trunk}: {ahead} ahead, {behind} behind")
+    console.print(f"  vs {trunk}: {ahead} ahead, {behind} behind", markup=False)
     console.print()
     console.print("  Tip: Use `gx stack` to start stacking, or `gx graph` to see all branches.")
 
 
 def _render_view(trunk: str, rows: list[ViewRow], has_gh: bool) -> None:
     console.print()
-    console.print(f"[bold]{trunk}[/bold]")
+    console.print(f"[bold]{escape(trunk)}[/bold]")
 
     for row in rows:
         parts: list[str] = [f"  <- {row.branch:<30}"]

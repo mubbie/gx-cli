@@ -7,6 +7,7 @@ import subprocess
 from typing import Optional
 
 import typer
+from rich.markup import escape
 
 from gx.commands.sync import _handle_rebase_failure
 from gx.utils.display import (
@@ -93,10 +94,10 @@ def retarget(
     shown_parent = old_parent or fork[:7]
 
     console.print()
-    console.print(f"[bold]Retargeting {branch} onto {new_target}...[/bold]")
+    console.print(f"[bold]Retargeting {escape(branch)} onto {escape(new_target)}...[/bold]")
     console.print()
-    console.print(f"  Old parent: {shown_parent}")
-    console.print(f"  New parent: {new_target}")
+    console.print(f"  Old parent: {shown_parent}", markup=False)
+    console.print(f"  New parent: {new_target}", markup=False)
     console.print()
 
     if dry_run:
@@ -140,7 +141,7 @@ def retarget(
     old_head = run_git(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], check=False)
     leases = integrated_remote_tips(get_local_branch_heads(), [branch])
 
-    console.print(f"  Rebasing {branch} onto {base_name} (using --onto)...")
+    console.print(f"  Rebasing {branch} onto {base_name} (using --onto)...", markup=False)
     # No timeout: killing a rebase half-way leaves the repo mid-operation.
     result = run_git_process(rebase_args("--onto", base, fork, branch))
     if result.returncode != 0:
@@ -162,7 +163,7 @@ def retarget(
     # The branch now sits on base, which may be origin/<target>.
     record_relationship(branch, new_target)
     update_parent_head(branch, base)
-    console.print(f"  Stack config updated: {branch} -> {new_target} (was: {shown_parent})")
+    console.print(f"  Stack config updated: {branch} -> {new_target} (was: {shown_parent})", markup=False)
 
     gh = shutil.which("gh")
     if gh:

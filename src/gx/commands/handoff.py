@@ -175,7 +175,7 @@ def handoff(
     else:
         output = _format_plain(data, is_stacked)
 
-    console.print(output)
+    console.print(output, markup=False)
 
     # Clipboard
     if copy:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 import typer
+from rich.markup import escape
 
 from gx.utils.display import console, print_error, print_warning
 from gx.utils.git import (
@@ -45,7 +46,7 @@ def context() -> None:
         branch = None
 
     if branch:
-        console.print(f"[bold]Branch:[/bold]       {branch}")
+        console.print(f"[bold]Branch:[/bold]       {escape(branch)}")
 
         # Tracking info
         try:
@@ -58,16 +59,16 @@ def context() -> None:
                     )
                     ahead, behind = ab.split()
                     if ahead == "0" and behind == "0":
-                        console.print(f"[bold]Tracking:[/bold]     {tracking} (up to date)")
+                        console.print(f"[bold]Tracking:[/bold]     {escape(tracking)} (up to date)")
                     else:
                         parts = []
                         if int(ahead) > 0:
                             parts.append(f"{ahead} ahead")
                         if int(behind) > 0:
                             parts.append(f"{behind} behind")
-                        console.print(f"[bold]Tracking:[/bold]     {tracking} ({', '.join(parts)})")
+                        console.print(f"[bold]Tracking:[/bold]     {escape(tracking)} ({', '.join(parts)})")
                 except GitError:
-                    console.print(f"[bold]Tracking:[/bold]     {tracking}")
+                    console.print(f"[bold]Tracking:[/bold]     {escape(tracking)}")
         except GitError:
             pass
 
@@ -80,7 +81,7 @@ def context() -> None:
                 )
                 ahead, behind = ab.split()
                 pad = " " * max(0, 8 - len(head_branch))
-                console.print(f"[bold]vs {head_branch}:[/bold]{pad} {ahead} ahead, {behind} behind")
+                console.print(f"[bold]vs {escape(head_branch)}:[/bold]{pad} {ahead} ahead, {behind} behind")
             except GitError:
                 pass
 
@@ -90,7 +91,7 @@ def context() -> None:
     commit = get_last_commit()
     if commit:
         age = time_ago(commit["date"])
-        console.print(f'[bold]Last commit:[/bold]  {commit["short_hash"]} "{commit["message"]}" ({age})')
+        console.print(f'[bold]Last commit:[/bold]  {commit["short_hash"]} "{escape(commit["message"])}" ({age})')
     else:
         console.print("[bold]Last commit:[/bold]  No commits yet")
 

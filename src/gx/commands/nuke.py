@@ -6,6 +6,7 @@ import re
 from typing import Optional
 
 import typer
+from rich.markup import escape
 
 from gx.utils.display import (
     confirm_action,
@@ -239,24 +240,24 @@ def nuke(
     # Show what will be deleted
     for info in infos:
         console.print()
-        console.print(f"[bold]Branch: {info['name']}[/bold]")
+        console.print(f"[bold]Branch: {escape(info['name'])}[/bold]")
         console.print()
 
         if info["local"]:
             date = time_ago(info.get("last_commit_date", "")) if info.get("last_commit_date") else ""
             msg = info.get("last_commit_msg", "")
             detail = f'(last commit: {date}, "{msg}")' if date else ""
-            console.print(f"  [red]\u2717[/red] Local branch          {detail}")
+            console.print(f"  [red]\u2717[/red] Local branch          {escape(detail)}")
         if not local:
             if info["remote"]:
-                console.print(f"  [red]\u2717[/red] Remote tracking ref   (origin/{info['name']})")
+                console.print(f"  [red]\u2717[/red] Remote tracking ref   (origin/{escape(info['name'])})")
                 console.print("  [red]\u2717[/red] Remote branch         (origin)")
             elif info.get("remote"):
                 console.print("  - Remote              (not found)")
 
         if not info["merged"]:
             console.print()
-            console.print(f"  This branch is [bold red]NOT[/bold red] merged into {head_branch}.")
+            console.print(f"  This branch is [bold red]NOT[/bold red] merged into {escape(head_branch)}.")
             if info.get("unmerged_commits", 0) > 0:
                 print_warning(f"You may lose {info['unmerged_commits']} commits.")
 
@@ -329,7 +330,7 @@ def _nuke_orphans(dry_run: bool, yes: bool) -> None:
     console.print()
     console.print("[bold]Orphaned branches:[/bold]")
     for orphan in stack.orphans:
-        console.print(f"  {orphan.name}")
+        console.print(f"  {orphan.name}", markup=False)
     console.print()
 
     if dry_run:

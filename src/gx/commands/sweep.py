@@ -154,19 +154,21 @@ def sweep(
     if merged:
         console.print("[bold]Merged branches (safe to delete):[/bold]")
         for b in merged:
-            console.print(f"  {b['name']:<30} merged {b['date']}")
+            console.print(f"  {b['name']:<30} merged {b['date']}", markup=False)
         console.print()
 
     if squash_merged:
         console.print("[bold]Likely squash-merged branches:[/bold]")
         for b in squash_merged:
-            console.print(f"  {b['name']:<30} last commit {b['date']} (all patches found on {head_branch})")
+            console.print(
+                f"  {b['name']:<30} last commit {b['date']} (all patches found on {head_branch})", markup=False,
+            )
         console.print()
 
     if stale_refs:
         console.print("[bold]Stale remote tracking refs:[/bold]")
         for ref in stale_refs:
-            console.print(f"  {ref}")
+            console.print(f"  {ref}", markup=False)
         console.print()
 
     total_branches = len(merged) + len(squash_merged)

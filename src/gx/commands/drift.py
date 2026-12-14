@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import typer
+from rich.markup import escape
 
 from gx.utils.config import DRIFT_MAX_COMMITS
 from gx.utils.display import console, print_error, print_info, print_success
@@ -104,7 +105,9 @@ def drift(
         print_success(f"No divergence. Your branch is based on the latest {target_branch}.")
         return
 
-    console.print(f"[bold]{current}[/bold] is {ahead_n} ahead, {behind_n} behind [bold]{target_branch}[/bold]")
+    console.print(
+        f"[bold]{escape(current)}[/bold] is {ahead_n} ahead, {behind_n} behind [bold]{escape(target_branch)}[/bold]"
+    )
     console.print()
 
     limit = None if full else DRIFT_MAX_COMMITS
@@ -112,10 +115,10 @@ def drift(
     # Commits on your branch
     if ahead_n > 0:
         your_commits = _get_commits_between(merge_base, "HEAD", limit=limit)
-        console.print(f"[bold]Commits on your branch (not on {target_branch}):[/bold]")
+        console.print(f"[bold]Commits on your branch (not on {escape(target_branch)}):[/bold]")
         for c in your_commits:
             age = time_ago(c["date"])
-            console.print(f"  [dim]{c['hash']}[/dim]  {age:<12} {c['message']}")
+            console.print(f"  [dim]{c['hash']}[/dim]  {age:<12} {escape(c['message'])}")
         if not full and ahead_n > DRIFT_MAX_COMMITS:
             console.print(f"  (and {ahead_n - DRIFT_MAX_COMMITS} more, use --full to see all)")
         console.print()
@@ -123,11 +126,11 @@ def drift(
     # Commits on target
     if behind_n > 0:
         target_commits = _get_commits_between(merge_base, ref, limit=limit)
-        console.print(f"[bold]Commits on {target_branch} (not on your branch):[/bold]")
+        console.print(f"[bold]Commits on {escape(target_branch)} (not on your branch):[/bold]")
         for c in target_commits:
             age = time_ago(c["date"])
             author = f" ({c['author']})" if c["author"] else ""
-            console.print(f"  [dim]{c['hash']}[/dim]  {age:<12} {c['message']}{author}")
+            console.print(f"  [dim]{c['hash']}[/dim]  {age:<12} {escape(c['message'] + author)}")
         if not full and behind_n > DRIFT_MAX_COMMITS:
             console.print(f"  (and {behind_n - DRIFT_MAX_COMMITS} more, use --full to see all)")
         console.print()
@@ -139,7 +142,7 @@ def drift(
             lines = stat_output.splitlines()
             if lines:
                 summary = lines[-1].strip()
-                console.print(f"Files diverged: {summary}")
+                console.print(f"Files diverged: {summary}", markup=False)
                 console.print()
     except GitError:
         pass

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import List, Optional
 
 import typer
+from rich.markup import escape
 
 from gx.utils.config import SYNC_CONFIRM_THRESHOLD
 from gx.utils.display import (
@@ -305,7 +306,7 @@ def _sync_with_update_refs(state: SyncState) -> bool:
     """Sync a linear chain with one `git rebase --update-refs`. Returns True on success."""
     chain = state.chain
     root, tip = chain[0], chain[-1]
-    console.print(f"  Rebasing stack onto {root} (using --update-refs)...")
+    console.print(f"  Rebasing stack onto {root} (using --update-refs)...", markup=False)
     # --update-refs never moves a branch that is checked out, and the branch
     # sync was started from still counts as checked out while git rebases
     # another one. Start from the tip so only the tip is checked out, and
@@ -442,7 +443,7 @@ def _root_is_fresh(root: str, fetch: bool) -> bool:
     )
     console.print()
     console.print("  Update it first, then re-run gx sync:")
-    console.print(f"    git checkout {root} && git pull --ff-only")
+    console.print(f"    git checkout {root} && git pull --ff-only", markup=False)
     return False
 
 
@@ -525,9 +526,11 @@ def _sync_stopped(config: dict, state: SyncState) -> None:
         print_warning(f"Could not save the sync state ({exc}). Afterwards, run gx sync again.")
     console.print()
     if in_progress:
-        console.print(f"  Sync stopped at {state.stopped_at}. Branches after it were not updated or pushed.")
+        console.print(
+            f"  Sync stopped at {state.stopped_at}. Branches after it were not updated or pushed.", markup=False,
+        )
     else:
-        console.print(f"  Sync stopped at {state.stopped_at}. Fix the problem above, then run: {RESUME}")
+        console.print(f"  Sync stopped at {state.stopped_at}. Fix the problem above, then run: {RESUME}", markup=False)
     raise typer.Exit(1)
 
 
@@ -650,7 +653,7 @@ def _continue_sync(dry_run: bool = False) -> None:
         print_dry_run(_continue_plan(state))
         return
     console.print()
-    console.print(f"[bold]Continuing sync:[/bold] {' -> '.join(state.chain)}")
+    console.print(f"[bold]Continuing sync:[/bold] {escape(' -> '.join(state.chain))}")
     console.print()
     if not _sync_with_onto(state):
         _sync_stopped(config, state)
@@ -737,7 +740,7 @@ def sync(
             raise typer.Exit(1)
 
     console.print()
-    console.print(f"[bold]Syncing stack:[/bold] {' -> '.join(chain)}")
+    console.print(f"[bold]Syncing stack:[/bold] {escape(' -> '.join(chain))}")
     console.print()
 
     state = SyncState(

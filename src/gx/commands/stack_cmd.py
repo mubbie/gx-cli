@@ -70,7 +70,7 @@ def _pick_parent() -> str | None:
         else:
             for i, b in enumerate(filtered, 1):
                 age = time_ago(b["date"])
-                console.print(f"  {i:>3}  {b['name']:<40} {age:<15} {b['author']}")
+                console.print(f"  {i:>3}  {b['name']:<40} {age:<15} {b['author']}", markup=False)
 
         console.print()
         try:

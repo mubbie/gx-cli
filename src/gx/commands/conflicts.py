@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 import typer
+from rich.markup import escape
 
 from gx.utils.display import console, print_error, print_info, print_success
 from gx.utils.git import (
@@ -220,7 +221,7 @@ def conflicts(
 
     ref = branch_ref(target_branch)
     console.print()
-    console.print(f"Checking [bold]{current}[/bold] against [bold]{target_branch}[/bold]...")
+    console.print(f"Checking [bold]{escape(current)}[/bold] against [bold]{escape(target_branch)}[/bold]...")
     console.print()
 
     try:
@@ -240,7 +241,7 @@ def conflicts(
                 lines = stat.splitlines()
                 if lines:
                     summary = lines[-1].strip()
-                    console.print(f"  {summary}")
+                    console.print(f"  {summary}", markup=False)
         except GitError:
             pass
         return
@@ -255,7 +256,7 @@ def conflicts(
     for conflict in found_conflicts:
         line_info = f"     {conflict['lines']}" if conflict["lines"] else ""
         author_info = f"     {conflict['authors']}" if conflict["authors"] else ""
-        console.print(f"  {conflict['file']}{line_info}{author_info}")
+        console.print(f"  {conflict['file']}{line_info}{author_info}", markup=False)
 
     if clean_files > 0:
         console.print()
