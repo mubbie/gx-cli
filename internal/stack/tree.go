@@ -1,6 +1,7 @@
 package stack
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
@@ -98,21 +99,19 @@ func BuildTree() *BranchStack {
 		}
 	}
 
-	// Calculate ahead/behind and merged status
-	// Batch merged check: one call per unique parent instead of per child
-	mergedCache := map[string]map[string]bool{} // parent -> set of merged branches
+	// Calculate ahead/behind. A branch is merged into its parent exactly when
+	// it has no commits the parent lacks, so ahead == 0 gives the merged
+	// status without a separate `git branch --merged` call per parent.
 	for childName, meta := range cfg.Branches {
 		child, childOK := nodes[childName]
 		_, parentOK := nodes[meta.Parent]
 		if childOK && parentOK {
-			child.Ahead, child.Behind = git.AheadBehind(childName, meta.Parent)
-
-			// Cache merged branches per parent
-			if _, ok := mergedCache[meta.Parent]; !ok {
-				mergedCache[meta.Parent] = git.MergedBranches(meta.Parent)
+			out, err := git.Run("rev-list", "--left-right", "--count", childName+"..."+meta.Parent)
+			if err != nil {
+				continue
 			}
-			if mergedCache[meta.Parent][childName] {
-				child.IsMerged = true
+			if n, _ := fmt.Sscanf(out, "%d %d", &child.Ahead, &child.Behind); n == 2 {
+				child.IsMerged = child.Ahead == 0
 			}
 		}
 	}
