@@ -65,9 +65,42 @@ def test_git_never_waits_for_an_editor(git_repo, monkeypatch):
     assert result.returncode == 0, result.stderr
 
 
+def _commit(repo, name, content):
+    (repo / name).write_text(content)
+    _git(["add", name], repo)
+    _git(["commit", "-q", "-m", name], repo)
+    return _git(["rev-parse", "HEAD"], repo).stdout.strip()
+
+
 def test_branch_exists_never_glob_matches(git_repo):
     _git(["branch", "feature-x"], git_repo)
     _git(["tag", "v1"], git_repo)
     assert gitmod.branch_exists("feature-x", cwd=str(git_repo))
     assert not gitmod.branch_exists("feature-*", cwd=str(git_repo))
     assert not gitmod.branch_exists("v1", cwd=str(git_repo))
+
+
+def test_integrated_recognises_squash_merges(git_repo):
+    repo = str(git_repo)
+    _git(["checkout", "-q", "-b", "A"], git_repo)
+    _commit(git_repo, "a1.txt", "a1\n")
+    a_tip = _commit(git_repo, "a2.txt", "a2\n")
+    _git(["checkout", "-q", "main"], git_repo)
+    assert not gitmod.integrated("main", a_tip, cwd=repo)
+    _git(["merge", "-q", "--squash", "A"], git_repo)
+    _git(["commit", "-q", "-m", "A squashed"], git_repo)
+    assert gitmod.integrated("main", a_tip, cwd=repo)
+
+
+def test_fork_point_survives_an_amended_parent(git_repo):
+    repo = str(git_repo)
+    _git(["checkout", "-q", "-b", "A"], git_repo)
+    a1 = _commit(git_repo, "a1.txt", "a1\n")
+    _git(["checkout", "-q", "-b", "B"], git_repo)
+    b1 = _commit(git_repo, "b1.txt", "b1\n")
+    _git(["checkout", "-q", "A"], git_repo)
+    _git(["commit", "-q", "--amend", "-m", "a1 amended"], git_repo)
+    amended = _git(["rev-parse", "A"], git_repo).stdout.strip()
+    main = _git(["rev-parse", "main"], git_repo).stdout.strip()
+    assert gitmod.fork_point(b1, amended, a1, cwd=repo) == (a1, True)
+    assert gitmod.fork_point(b1, amended, "", cwd=repo) == (main, False)

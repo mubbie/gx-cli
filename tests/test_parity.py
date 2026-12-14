@@ -187,6 +187,26 @@ def both(tmp_path: Path, setup: Callable[[Repo], None], args: list[str], stdin: 
     return go, py
 
 
+def again(go: Result, py: Result, args: list[str], stdin: str = "",
+          before: Callable[[Repo], None] | None = None) -> tuple[Result, Result]:
+    """Run a follow-up step on both repos of an earlier both() and compare again."""
+    out = []
+    for res, impl in ((go, "go"), (py, "py")):
+        if before is not None:
+            before(res.repo)
+        out.append(run_gx(impl, res.repo, args, stdin))
+    g, p = out
+    assert (g.code == 0) == (p.code == 0), (
+        f"exit status differs: go={g.code} py={p.code}\n--- go ---\n{g.out}\n--- py ---\n{p.out}"
+    )
+    for key in sorted(set(g.snap) | set(p.snap)):
+        assert g.snap.get(key) == p.snap.get(key), (
+            f"{key} differs after gx {' '.join(args)}\ngo: {g.snap.get(key)}\npy: {p.snap.get(key)}"
+            f"\n--- go ---\n{g.out}\n--- py ---\n{p.out}"
+        )
+    return g, p
+
+
 # ---------------------------------------------------------------------------
 # Stack builders
 # ---------------------------------------------------------------------------
@@ -782,6 +802,36 @@ def test_argument_handling(tmp_path, args):
         r.git("checkout", "-q", "main")
 
     both(tmp_path, setup, args)
+
+
+# ---------------------------------------------------------------------------
+# stacks whose history no longer matches the metadata
+# ---------------------------------------------------------------------------
+
+def _squash_merge_parent(r: Repo) -> None:
+    """main -> A (a1, a2) -> B (b1); A then lands on main as one squashed commit."""
+    r.branch("A", "main", "a1", "a2")
+    r.branch("B", "A", "b1")
+    r.stack({"A": "main", "B": "A"})
+    r.push("A", "B")
+    r.git("checkout", "-q", "main")
+    r.git("merge", "-q", "--squash", "A")
+    r.git("commit", "-q", "-m", "A (squashed)")
+    r.push("main")
+
+
+def test_nuking_an_unmerged_parent_keeps_its_commits_in_the_child(tmp_path):
+    """Deleting A without merging it must not make the next sync drop A's work from B."""
+    def setup(r: Repo) -> None:
+        linear_stack(r)
+        r.git("checkout", "-q", "main")
+
+    go, py = both(tmp_path, setup, ["nuke", "A", "--yes"], stdin="y\n")
+    assert go.code == 0, go.out
+    go, py = again(go, py, ["sync"], before=lambda r: r.git("checkout", "-q", "B"))
+    assert go.code == 0, go.out
+    for res in (go, py):
+        assert res.repo.subjects("B", "main") == ["b1", "a1"]
 
 
 # ---------------------------------------------------------------------------

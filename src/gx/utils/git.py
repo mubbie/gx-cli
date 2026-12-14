@@ -355,6 +355,105 @@ def branch_exists(name: str, remote: bool = False, cwd: str | None = None) -> bo
     return bool(run_git(["rev-parse", "--verify", "--quiet", ref], cwd=cwd, check=False))
 
 
+def is_ancestor(a: str, b: str, cwd: str | None = None) -> bool:
+    """True if commit a is an ancestor of (or equal to) b."""
+    if not a or not b:
+        return False
+    return git_succeeds(["merge-base", "--is-ancestor", a, b], cwd=cwd)
+
+
+def count_commits(base: str, tip: str, cwd: str | None = None) -> int:
+    """Number of commits in base..tip, or -1 if git can't tell."""
+    out = run_git(["rev-list", "--count", f"{base}..{tip}"], cwd=cwd, check=False)
+    return int(out) if out.isdigit() else -1
+
+
+def integrated(upstream: str, tip: str, cwd: str | None = None) -> bool:
+    """True if tip's work has landed in upstream.
+
+    That is: tip is an ancestor of upstream, every commit of tip is in
+    upstream as an equivalent patch (a rebase merge or cherry-picks, as `git
+    cherry` sees them), or the whole range is there as one commit (a squash
+    merge).
+    """
+    if is_ancestor(tip, upstream, cwd=cwd):
+        return True
+    result = run_git_process(["cherry", upstream, tip], cwd=cwd, timeout=_QUERY_TIMEOUT)
+    if result.returncode == 0 and not any(line.startswith("+") for line in result.stdout.splitlines()):
+        return True
+    mb = run_git(["merge-base", upstream, tip], cwd=cwd, check=False)
+    if not mb:
+        return False
+    # Squash the range into a throwaway commit and look for its patch.
+    squash = run_git_process(
+        ["-c", "user.name=gx", "-c", "user.email=gx@localhost",
+         "commit-tree", f"{tip}^{{tree}}", "-p", mb, "-m", "squash"],
+        cwd=cwd, timeout=_QUERY_TIMEOUT,
+    )
+    if squash.returncode != 0:
+        return False
+    out = run_git(["cherry", upstream, squash.stdout.strip()], cwd=cwd, check=False)
+    return out.startswith("-")
+
+
+def fork_point(branch_tip: str, old_parent_tip: str, parent_head: str, cwd: str | None = None) -> tuple[str, bool]:
+    """The commit after which a branch's own commits start.
+
+    Takes the tip its parent had before anything was rebased and the
+    parent_head gx recorded when the branch was last stacked, synced or
+    retargeted. Both candidates count only if the branch still contains them,
+    and the newer one wins: parent_head is newer when the parent was reset or
+    when nuke or sweep re-parented the branch after its parent's work landed,
+    the parent's tip is newer once the branch has picked up later parent
+    commits. Returns (commit, exact); exact is False when the branch contains
+    neither (the parent was amended or rebased and nothing was recorded), and
+    the commit is then the merge base with the parent, or "" if that is
+    unknown too.
+    """
+    tip_ok = is_ancestor(old_parent_tip, branch_tip, cwd=cwd)
+    head_ok = bool(parent_head) and parent_head != old_parent_tip and is_ancestor(parent_head, branch_tip, cwd=cwd)
+    if tip_ok and head_ok:
+        return (old_parent_tip if is_ancestor(parent_head, old_parent_tip, cwd=cwd) else parent_head), True
+    if tip_ok:
+        return old_parent_tip, True
+    if head_ok:
+        return parent_head, True
+    if not old_parent_tip:
+        return "", False
+    return run_git(["merge-base", branch_tip, old_parent_tip], cwd=cwd, check=False), False
+
+
+def worktree_branches(cwd: str | None = None) -> dict[str, str]:
+    """Each branch checked out in a worktree other than the current one, with its path."""
+    current = run_git(["symbolic-ref", "-q", "HEAD"], cwd=cwd, check=False)
+    result: dict[str, str] = {}
+    path = ""
+    for line in run_git(["worktree", "list", "--porcelain"], cwd=cwd, check=False).splitlines():
+        if line.startswith("worktree "):
+            path = line[len("worktree "):]
+        elif line.startswith("branch ") and line[len("branch "):] != current:
+            result[line[len("branch refs/heads/"):]] = path
+    return result
+
+
+def rebase_args(*args: str) -> list[str]:
+    """`rebase` plus --no-update-refs where git supports it.
+
+    A user's rebase.updateRefs setting must not make a single-branch rebase
+    move other branches as well.
+    """
+    return ["rebase", *(["--no-update-refs"] if supports_update_refs() else []), *args]
+
+
+def rebase_in_progress(cwd: str | None = None) -> bool:
+    """True if a rebase is stopped in this worktree."""
+    try:
+        git_dir = get_git_dir(cwd=cwd)
+    except GitError:
+        return False
+    return os.path.isdir(os.path.join(git_dir, "rebase-merge")) or os.path.isdir(os.path.join(git_dir, "rebase-apply"))
+
+
 def get_merged_branches(into: str, cwd: str | None = None) -> set[str]:
     """Return local branches merged into `into`.
 

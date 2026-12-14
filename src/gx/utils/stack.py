@@ -7,6 +7,7 @@ import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 import typer
 
@@ -257,18 +258,54 @@ def topo_sort(branches_list: list[str]) -> list[str]:
     return result
 
 
-def _remove_from_config(config: dict, branch: str) -> None:
-    """Drop branch from config, re-parenting its children onto its parent."""
+def _landed_in(branch: str, sha: str) -> bool:
+    """True if the commits up to sha are in branch. Unknown counts as not landed."""
+    from gx.utils.git import integrated
+
+    tip = run_git(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], check=False)
+    return bool(tip) and integrated(tip, sha)
+
+
+def _remove_from_config(config: dict, branch: str, landed: Callable[[str, str], bool] | None = None) -> None:
+    """Drop branch from config and move its children onto its parent.
+
+    A child's parent_head marks where the child's own commits start, and
+    sync and retarget drop everything before it. It still points at the
+    removed branch, which is right when that branch's work has landed in the
+    new parent; otherwise it is moved back to where the removed branch
+    started, so the child keeps those commits instead of losing them.
+    landed may be None to skip that check (the child keeps its parent_head).
+    """
     branches = config["branches"]
     entry = branches.pop(branch, None)
     new_parent = entry["parent"] if entry else config.get("metadata", {}).get("main_branch", "")
-    for child, meta in list(branches.items()):
+    removed_head = entry.get("parent_head", "") if entry else ""
+    for child in sorted(branches):
+        meta = branches[child]
         if meta.get("parent") != branch:
             continue
         if not new_parent or new_parent in (child, branch):
             del branches[child]
-        else:
-            meta["parent"] = new_parent
+            continue
+        meta["parent"] = new_parent
+        if landed is not None and meta.get("parent_head") and not landed(new_parent, meta["parent_head"]):
+            meta["parent_head"] = removed_head
+
+
+def cycle_from(config: dict, branch: str) -> list[str] | None:
+    """Follow parents up from branch; return the loop it runs into, e.g. [A, B, A]."""
+    branches = config.get("branches", {})
+    seen: dict[str, int] = {}
+    path: list[str] = []
+    cur = branch
+    while True:
+        if cur in seen:
+            return path[seen[cur]:] + [cur]
+        seen[cur] = len(path)
+        path.append(cur)
+        if cur not in branches:
+            return None
+        cur = branches[cur]["parent"]
 
 
 def remove_branch(branch: str) -> None:
@@ -278,7 +315,7 @@ def remove_branch(branch: str) -> None:
     branch never drops the rest of its stack from the config.
     """
     config = load_stack_config()
-    _remove_from_config(config, branch)
+    _remove_from_config(config, branch, _landed_in)
     save_stack_config(config)
 
 
@@ -289,7 +326,7 @@ def clean_deleted_branches() -> None:
     existing = {ref[len("refs/heads/"):] for ref in output.splitlines() if ref.startswith("refs/heads/")}
     gone = sorted(b for b in config["branches"] if b not in existing)
     for branch in gone:
-        _remove_from_config(config, branch)
+        _remove_from_config(config, branch, _landed_in)
     if gone:
         save_stack_config(config)
 

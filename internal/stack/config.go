@@ -212,6 +212,25 @@ func (c *Config) StackChainOf(branch string) []string {
 	return chain
 }
 
+// CycleFrom follows parents up from branch and returns the loop it runs
+// into, e.g. [A B A], or nil when the walk ends at an untracked branch.
+func (c *Config) CycleFrom(branch string) []string {
+	seen := make(map[string]int)
+	var path []string
+	for cur := branch; ; {
+		if i, ok := seen[cur]; ok {
+			return append(path[i:], cur)
+		}
+		seen[cur] = len(path)
+		path = append(path, cur)
+		meta, ok := c.Branches[cur]
+		if !ok {
+			return nil
+		}
+		cur = meta.Parent
+	}
+}
+
 // DescendantsOf walks down from branch, returns all descendants in order.
 func (c *Config) DescendantsOf(branch string) []string {
 	var result []string
@@ -284,26 +303,58 @@ func RemoveBranch(branch string) error {
 	if err != nil {
 		return err
 	}
-	cfg.removeBranch(branch)
+	cfg.removeBranch(branch, landedIn)
 	return cfg.Save()
 }
 
-func (c *Config) removeBranch(branch string) {
+// landedIn reports whether the commits up to sha are in branch (merged,
+// rebased, cherry-picked or squashed). Unknown counts as not landed.
+func landedIn(branch, sha string) bool {
+	tip, err := git.Run("rev-parse", "--verify", "-q", "refs/heads/"+branch)
+	if err != nil || tip == "" {
+		return false
+	}
+	return git.Integrated(tip, sha)
+}
+
+// removeBranch drops branch from the config and moves its children onto its
+// parent. A child's parent_head marks where the child's own commits start,
+// and sync and retarget drop everything before it. It still points at the
+// removed branch, which is right when that branch's work has landed in the
+// new parent; otherwise it is moved back to where the removed branch
+// started, so the child keeps those commits instead of losing them.
+// landed may be nil to skip that check (the child keeps its parent_head).
+func (c *Config) removeBranch(branch string, landed func(parent, sha string) bool) {
 	newParent := c.Meta.MainBranch
+	removedHead := ""
 	if meta, ok := c.Branches[branch]; ok {
 		newParent = meta.Parent
+		removedHead = meta.ParentHead
 	}
 	delete(c.Branches, branch)
-	for name, meta := range c.Branches {
+	for _, name := range sortedNames(c.Branches) {
+		meta := c.Branches[name]
 		if meta.Parent != branch {
 			continue
 		}
 		if newParent == "" || newParent == name || newParent == branch {
 			delete(c.Branches, name)
-		} else {
-			meta.Parent = newParent
+			continue
+		}
+		meta.Parent = newParent
+		if landed != nil && meta.ParentHead != "" && !landed(newParent, meta.ParentHead) {
+			meta.ParentHead = removedHead
 		}
 	}
+}
+
+func sortedNames(m map[string]*BranchMeta) []string {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // CleanDeleted removes entries for branches that no longer exist locally,
@@ -331,7 +382,7 @@ func CleanDeleted() error {
 	}
 	sort.Strings(gone)
 	for _, name := range gone {
-		cfg.removeBranch(name)
+		cfg.removeBranch(name, landedIn)
 	}
 	return cfg.Save()
 }
