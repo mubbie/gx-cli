@@ -1126,6 +1126,40 @@ def test_init(tmp_path):
     assert go.code == 0
 
 
+def _release_by_default(r: Repo) -> None:
+    r.git("branch", "-m", "main", "release")
+    r.git("config", "init.defaultBranch", "release")
+
+
+def _origin_head_unreachable(r: Repo) -> None:
+    r.git("branch", "release")
+    r.push("release")
+    r.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release")
+    r.git("remote", "set-url", "origin", str(r.base / "gone.git"))
+
+
+def _remote_head_without_origin_head(r: Repo) -> None:
+    r.git("branch", "release")
+    r.push("release")
+    r.git("symbolic-ref", "HEAD", "refs/heads/release", cwd=r.origin)
+    r.git("symbolic-ref", "--delete", "refs/remotes/origin/HEAD", check=False)
+
+
+@pytest.mark.parametrize("setup, origin, trunk", [
+    (_release_by_default, False, "release"),
+    (_origin_head_unreachable, True, "release"),
+    (_remote_head_without_origin_head, True, "main"),
+])
+def test_init_finds_the_trunk_like_every_other_command(tmp_path, setup, origin, trunk):
+    # Python's gx init asked the remote (`git remote show origin`, with no
+    # timeout) and only knew main, master and develop.
+    go, py = both(tmp_path, setup, ["init"], with_origin=origin)
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert f"Trunk: {trunk}" in res.out, res.out
+        data = json.loads((res.repo.work / ".git" / "gx" / "stack.json").read_text())
+        assert data["metadata"]["main_branch"] == trunk
+
 
 @pytest.mark.parametrize("args", [
     ["sync"], ["stack", "a", "main"], ["undo"], ["nuke", "x", "--yes"], ["up"], ["graph"], ["init"],
