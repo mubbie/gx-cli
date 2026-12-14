@@ -121,6 +121,8 @@ func runSync(cmd *cobra.Command, args []string) error {
 	if !rootIsFresh(root, !noFetch) {
 		return fmt.Errorf("sync stopped because %s is behind its upstream", root)
 	}
+	// Before rewriting anything, note which remote tips each branch already contains.
+	leases := git.IntegratedRemoteTips("origin", heads, syncBranches)
 
 	var success bool
 	if useUpdateRefs {
@@ -158,7 +160,7 @@ func runSync(cmd *cobra.Command, args []string) error {
 	if syncErr == nil {
 		fmt.Println()
 		fmt.Println("  Pushing updated branches...")
-		results := git.ForcePushBranches("origin", syncBranches)
+		results := git.ForcePushBranches("origin", syncBranches, leases)
 		for _, branch := range syncBranches {
 			if err := results[branch]; err != nil {
 				syncErr = fmt.Errorf("one or more branches failed to push")

@@ -128,6 +128,8 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 	git.Run("fetch", "origin")
 	remoteTarget = retargetBase(newTarget)
 
+	leases := git.IntegratedRemoteTips("origin", git.LocalBranchHeads(), []string{branch})
+
 	// Rebase
 	fmt.Printf("  Rebasing %s onto %s (using --onto)...\n", branch, remoteTarget)
 	out, err := git.RunCombined("rebase", "--onto", remoteTarget, oldParentRef, branch)
@@ -139,7 +141,7 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 	// Push
-	if err := git.ForcePushBranches("origin", []string{branch})[branch]; err != nil {
+	if err := git.ForcePushBranches("origin", []string{branch}, leases)[branch]; err != nil {
 		ui.PrintWarning(fmt.Sprintf("Rebased but failed to push: %s", err))
 	} else {
 		ui.PrintSuccess(fmt.Sprintf("Rebased and pushed %s", branch))

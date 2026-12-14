@@ -21,11 +21,8 @@ func LocalBranchExists(name string) bool {
 	return err == nil
 }
 
-// ForcePushArgs returns the safest force-push flags this git supports.
-// --force-with-lease alone is defeated by a background fetch (an IDE's
-// auto-fetch moves the remote-tracking ref the lease is checked against);
-// --force-if-includes additionally requires that the remote tip was once part
-// of the local branch, so commits pushed by someone else are never dropped.
+// ForcePushArgs describes the force-push protection used by
+// ForcePushBranches, for dry-run output.
 func ForcePushArgs() []string {
 	if SupportsForceIfIncludes() {
 		return []string{"--force-with-lease", "--force-if-includes"}
@@ -33,14 +30,63 @@ func ForcePushArgs() []string {
 	return []string{"--force-with-lease"}
 }
 
+// IntegratedRemoteTips returns, for each branch whose remote-tracking ref
+// (refs/remotes/<remote>/<branch>) is already contained in the branch's
+// local tip, the SHA of that remote tip. Call it before rewriting the
+// branches, with their current heads. Pushing with an explicit lease on
+// these SHAs is safe: the remote can only be overwritten if it still points
+// at a commit the local branch already had.
+func IntegratedRemoteTips(remote string, heads map[string]string, branches []string) map[string]string {
+	prefix := "refs/remotes/" + remote + "/"
+	remoteTips := make(map[string]string)
+	out := RunUnchecked("for-each-ref", "--format=%(objectname) %(refname)", prefix)
+	for _, line := range strings.Split(out, "\n") {
+		if sha, ref, ok := strings.Cut(line, " "); ok && strings.HasPrefix(ref, prefix) {
+			remoteTips[strings.TrimPrefix(ref, prefix)] = sha
+		}
+	}
+	tips := make(map[string]string)
+	for _, b := range branches {
+		r, local := remoteTips[b], heads[b]
+		if r == "" || local == "" {
+			continue
+		}
+		if r == local {
+			tips[b] = r
+		} else if _, err := Run("merge-base", "--is-ancestor", r, local); err == nil {
+			tips[b] = r
+		}
+	}
+	return tips
+}
+
 // ForcePushBranches pushes local branches to the same names on remote in a
 // single git push and returns one result per branch (nil on success).
-func ForcePushBranches(remote string, branches []string) map[string]error {
+//
+// A branch listed in expect is pushed with --force-with-lease=<ref>:<sha>
+// (see IntegratedRemoteTips). Every other branch uses --force-with-lease
+// against its remote-tracking ref plus, on git >= 2.30, --force-if-includes.
+// The lease alone is defeated by a background fetch (an IDE's auto-fetch
+// moves the remote-tracking ref it checks); --force-if-includes also requires
+// that the remote tip appears in the local branch's reflog, so commits pushed
+// by someone else are not dropped. The explicit lease avoids depending on the
+// reflog, whose old entries git expires after 90 days.
+func ForcePushBranches(remote string, branches []string, expect map[string]string) map[string]error {
 	results := make(map[string]error, len(branches))
 	if len(branches) == 0 {
 		return results
 	}
-	args := append([]string{"push", "--porcelain"}, ForcePushArgs()...)
+	args := []string{"push", "--porcelain"}
+	if SupportsForceIfIncludes() {
+		args = append(args, "--force-if-includes")
+	}
+	for _, b := range branches {
+		if sha := expect[b]; sha != "" {
+			args = append(args, "--force-with-lease=refs/heads/"+b+":"+sha)
+		} else {
+			args = append(args, "--force-with-lease=refs/heads/"+b)
+		}
+	}
 	args = append(args, remote)
 	for _, b := range branches {
 		args = append(args, "refs/heads/"+b+":refs/heads/"+b)

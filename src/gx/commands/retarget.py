@@ -24,6 +24,8 @@ from gx.utils.git import (
     ensure_git_repo,
     force_push_branches,
     get_current_branch,
+    get_local_branch_heads,
+    integrated_remote_tips,
     is_clean_working_tree,
     run_git,
 )
@@ -133,6 +135,7 @@ def retarget(
         pass
 
     remote_target = _retarget_base(new_target)
+    leases = integrated_remote_tips(get_local_branch_heads(), [branch])
 
     # Rebase with --onto
     console.print(f"  Rebasing {branch} onto {remote_target} (using --onto)...")
@@ -151,7 +154,7 @@ def retarget(
         raise typer.Exit(1)
 
     # Push
-    push_error = force_push_branches([branch]).get(branch)
+    push_error = force_push_branches([branch], expect=leases).get(branch)
     if push_error is None:
         print_success(f"Rebased and pushed {branch}")
     else:

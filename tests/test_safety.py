@@ -293,9 +293,24 @@ def test_force_push_does_not_overwrite_unseen_remote_commits(repo, tmp_path):
     git(other, "push", "-q", "origin", "B")
     theirs = git(other, "rev-parse", "B")
     git(repo, "fetch", "-q", "origin")  # e.g. an IDE's auto-fetch
+    leases = gitmod.integrated_remote_tips(gitmod.get_local_branch_heads(), ["B"])
+    assert leases == {}
     git(repo, "commit", "-q", "--amend", "-m", "rewritten")
 
-    result = gitmod.force_push_branches(["B"])
+    result = gitmod.force_push_branches(["B"], expect=leases)
     if gitmod.get_git_version()[:2] >= (2, 30):
         assert result["B"] is not None
         assert git((repo.parent / "origin.git"), "rev-parse", "B") == theirs
+
+
+def test_force_push_works_after_reflog_expiry(repo):
+    """git expires reflog entries after 90 days; old branches must still sync."""
+    git(repo, "checkout", "-q", "-b", "B")
+    commit(repo, "b.txt")
+    git(repo, "push", "-q", "-u", "origin", "B")
+    git(repo, "reflog", "expire", "--expire=now", "--all")
+    leases = gitmod.integrated_remote_tips(gitmod.get_local_branch_heads(), ["B"])
+    git(repo, "commit", "-q", "--amend", "-m", "rewritten")
+
+    assert gitmod.force_push_branches(["B"], expect=leases) == {"B": None}
+    assert git(repo.parent / "origin.git", "rev-parse", "B") == git(repo, "rev-parse", "B")

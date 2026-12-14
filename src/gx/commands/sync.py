@@ -29,6 +29,7 @@ from gx.utils.git import (
     get_git_dir,
     get_git_version,
     get_local_branch_heads,
+    integrated_remote_tips,
     is_clean_working_tree,
     run_git,
     supports_update_refs,
@@ -204,12 +205,12 @@ def _root_is_fresh(root: str, fetch: bool) -> bool:
     return False
 
 
-def _push_branches(branches: list[str]) -> bool:
-    """Push all branches in one git push, with --force-with-lease (and --force-if-includes)."""
+def _push_branches(branches: list[str], leases: dict[str, str]) -> bool:
+    """Push all branches in one git push, never overwriting commits the stack hasn't seen."""
     console.print()
     console.print("  Pushing updated branches...")
     pushed = True
-    results = force_push_branches(branches)
+    results = force_push_branches(branches, expect=leases)
     for branch in branches:
         error = results.get(branch)
         if error is None:
@@ -312,6 +313,8 @@ def sync(
     # Make sure we are not about to rebase onto a stale root (issue #4)
     if not _root_is_fresh(root, fetch=not no_fetch):
         raise typer.Exit(1)
+    # Before rewriting anything, note which remote tips each branch already contains.
+    leases = integrated_remote_tips(heads, sync_branches)
 
     # Confirm for long chains
     if len(sync_branches) >= SYNC_CONFIRM_THRESHOLD:
@@ -343,7 +346,7 @@ def sync(
             if branch in config["branches"]:
                 config["branches"][branch]["parent_head"] = heads[parents[i]]
         save_stack_config(config)
-        if not _push_branches(sync_branches):
+        if not _push_branches(sync_branches, leases):
             raise typer.Exit(1)
     except (GitError, OSError) as exc:
         print_error(str(exc))

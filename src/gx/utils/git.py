@@ -210,16 +210,42 @@ def local_branch_exists(name: str, cwd: str | None = None) -> bool:
 
 
 def force_push_args() -> list[str]:
-    """The safest force-push flags this git supports.
-
-    --force-with-lease alone is defeated by a background fetch (an IDE's
-    auto-fetch moves the remote-tracking ref the lease is checked against);
-    --force-if-includes also requires that the remote tip was once part of
-    the local branch, so commits pushed by someone else are never dropped.
-    """
+    """The force-push protection force_push_branches uses, for dry-run output."""
     if get_git_version()[:2] >= (2, 30):
         return ["--force-with-lease", "--force-if-includes"]
     return ["--force-with-lease"]
+
+
+def integrated_remote_tips(
+    heads: dict[str, str], branches: list[str], remote: str = "origin", cwd: str | None = None,
+) -> dict[str, str]:
+    """Remote tips that each branch's local tip already contains.
+
+    Call before rewriting the branches, with their current heads. Pushing with
+    an explicit lease on these SHAs is safe: the remote is only overwritten if
+    it still points at a commit the local branch already had.
+    """
+    prefix = f"refs/remotes/{remote}/"
+    output = run_git(["for-each-ref", "--format=%(objectname) %(refname)", prefix], cwd=cwd, check=False)
+    remote_tips: dict[str, str] = {}
+    for line in output.splitlines():
+        sha, _, ref = line.partition(" ")
+        if ref.startswith(prefix):
+            remote_tips[ref[len(prefix):]] = sha
+    tips: dict[str, str] = {}
+    for b in branches:
+        r, local = remote_tips.get(b), heads.get(b)
+        if not r or not local:
+            continue
+        if r == local:
+            tips[b] = r
+        else:
+            result = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", r, local], capture_output=True, cwd=cwd,
+            )
+            if result.returncode == 0:
+                tips[b] = r
+    return tips
 
 
 def parse_push_porcelain(output: str) -> dict[str, str | None]:
@@ -236,14 +262,35 @@ def parse_push_porcelain(output: str) -> dict[str, str | None]:
     return results
 
 
-def force_push_branches(branches: list[str], remote: str = "origin", cwd: str | None = None) -> dict[str, str | None]:
+def force_push_branches(
+    branches: list[str],
+    remote: str = "origin",
+    cwd: str | None = None,
+    expect: dict[str, str] | None = None,
+) -> dict[str, str | None]:
     """Push local branches to the same names on remote in one git push.
+
+    A branch listed in expect is pushed with --force-with-lease=<ref>:<sha>
+    (see integrated_remote_tips). Every other branch uses --force-with-lease
+    against its remote-tracking ref plus, on git >= 2.30, --force-if-includes.
+    The lease alone is defeated by a background fetch (an IDE's auto-fetch
+    moves the remote-tracking ref it checks); --force-if-includes also requires
+    that the remote tip appears in the local branch's reflog, so commits pushed
+    by someone else are not dropped. The explicit lease avoids depending on the
+    reflog, whose old entries git expires after 90 days.
 
     Returns branch -> None on success or an error message.
     """
     if not branches:
         return {}
-    args = ["push", "--porcelain", *force_push_args(), remote]
+    expect = expect or {}
+    args = ["push", "--porcelain"]
+    if get_git_version()[:2] >= (2, 30):
+        args.append("--force-if-includes")
+    for b in branches:
+        sha = expect.get(b)
+        args.append(f"--force-with-lease=refs/heads/{b}:{sha}" if sha else f"--force-with-lease=refs/heads/{b}")
+    args.append(remote)
     args += [f"refs/heads/{b}:refs/heads/{b}" for b in branches]
     result = subprocess.run(
         ["git"] + args, capture_output=True, text=True, cwd=cwd, encoding="utf-8", errors="replace",
