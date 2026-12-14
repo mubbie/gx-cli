@@ -391,11 +391,13 @@ def test_sync_explicit_branches_drops_duplicates(tmp_path):
     assert go.repo.subjects("B", "main") == ["b1", "a1"]
 
 
-@pytest.mark.parametrize("args", [
-    ["B", "A"],               # the first branch listed is stacked on another listed one
-    ["main", "X"],            # X sits on a branch outside the sync
+@pytest.mark.parametrize("args,reason", [
+    # the first branch listed is stacked on another listed one
+    (["B", "A"], "B is listed first, but it is stacked on A, which is also listed. Put A first"),
+    # X sits on a branch outside the sync
+    (["main", "X"], "X is stacked on Y, which is not part of this sync"),
 ])
-def test_sync_explicit_branches_refuses_orders_that_move_the_root(tmp_path, args):
+def test_sync_explicit_branches_refuses_orders_that_move_the_root(tmp_path, args, reason):
     refs_before: dict[str, str] = {}
 
     def setup(r: Repo) -> None:
@@ -410,6 +412,7 @@ def test_sync_explicit_branches_refuses_orders_that_move_the_root(tmp_path, args
     go, py = both(tmp_path, setup, ["sync", "--no-fetch", *args])
     for res in (go, py):
         assert res.code != 0
+        assert reason in " ".join(res.out.split())
         assert res.snap["refs"] == refs_before[str(res.repo.base)], res.out
 
 

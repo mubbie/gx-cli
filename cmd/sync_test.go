@@ -194,8 +194,9 @@ func TestSyncExplicitBranchesIncludeASkippedParent(t *testing.T) {
 	if got := subjects(t, work, "main..B"); got != "add b.txt,add a.txt" {
 		t.Fatalf("B = %q", got)
 	}
-	if err := runGx(t, work, "sync", "--no-fetch", "B", "A"); err == nil {
-		t.Fatal("expected gx sync B A to be refused: B is stacked on A")
+	err := runGx(t, work, "sync", "--no-fetch", "B", "A")
+	if err == nil || !strings.Contains(err.Error(), "B is listed first, but it is stacked on A") {
+		t.Fatalf("expected gx sync B A to be refused as B is stacked on A, got %v", err)
 	}
 }
 

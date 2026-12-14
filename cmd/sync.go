@@ -777,6 +777,22 @@ func explicitChain(cfg *stack.Config, args []string) (chain, added []string, err
 			break
 		}
 	}
+	// The root can't be stacked on another branch of the sync: it would have
+	// to be rebased onto it. A cycle back to the root is reported later.
+	var above []string
+	seen := map[string]bool{root: true}
+	p := cfg.ParentOf(root)
+	for ; p != "" && !seen[p]; p = cfg.ParentOf(p) {
+		seen[p] = true
+		above = append(above, p)
+	}
+	if p != root {
+		for _, a := range above {
+			if member[a] {
+				return nil, nil, fmt.Errorf("%s is listed first, but it is stacked on %s, which is also listed. Put %s first", root, a, a)
+			}
+		}
+	}
 	ordered := []string{root}
 	for _, b := range list {
 		if b == root {
@@ -792,7 +808,7 @@ func explicitChain(cfg *stack.Config, args []string) (chain, added []string, err
 			p = cfg.ParentOf(p)
 		}
 		if len(missing) > 0 && !member[p] {
-			return nil, nil, fmt.Errorf("%s is stacked on %s, which is not part of this sync. List %s too, or move %s first with gx retarget %s %s", b, missing[0], missing[0], b, b, root)
+			return nil, nil, fmt.Errorf("%s is stacked on %s, which is not part of this sync and not stacked on %s. Sync %s with its own stack, or move it onto %s first with gx retarget %s %s", b, missing[0], root, b, root, b, root)
 		}
 		for j := len(missing) - 1; j >= 0; j-- {
 			if !member[missing[j]] {

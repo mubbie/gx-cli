@@ -776,6 +776,21 @@ def _explicit_chain(config: dict, args: list[str]) -> tuple[list[str], list[str]
     member = set(listed)
     trunks = _trunk_names(config)
     root = next((b for b in listed if b in trunks), listed[0])
+    # The root can't be stacked on another branch of the sync: it would have
+    # to be rebased onto it. A cycle back to the root is reported later.
+    above: list[str] = []
+    seen = {root}
+    parent = get_parent_config(config, root)
+    while parent and parent not in seen:
+        seen.add(parent)
+        above.append(parent)
+        parent = get_parent_config(config, parent)
+    if parent != root:
+        for name in above:
+            if name in member:
+                raise GitError(
+                    f"{root} is listed first, but it is stacked on {name}, which is also listed. Put {name} first"
+                )
     ordered = [root]
     added: list[str] = []
     for branch in listed:
@@ -791,8 +806,8 @@ def _explicit_chain(config: dict, args: list[str]) -> tuple[list[str], list[str]
             parent = get_parent_config(config, parent)
         if missing and parent not in member:
             raise GitError(
-                f"{branch} is stacked on {missing[0]}, which is not part of this sync. "
-                f"List {missing[0]} too, or move {branch} first with gx retarget {branch} {root}"
+                f"{branch} is stacked on {missing[0]}, which is not part of this sync and not stacked on {root}. "
+                f"Sync {branch} with its own stack, or move it onto {root} first with gx retarget {branch} {root}"
             )
         for name in reversed(missing):
             if name not in member:
