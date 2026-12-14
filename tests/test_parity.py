@@ -880,7 +880,7 @@ def test_retarget_with_nothing_to_do(tmp_path):
 def test_sync_dry_run_reports_the_strategy_it_will_use(tmp_path):
     go, py = both(tmp_path, sibling_stack, ["sync", "--dry-run"])
     for res in (go, py):
-        assert "--onto (fallback): the stack has siblings" in res.out
+        assert "will use --onto strategy (the stack has siblings)" in res.out
         assert "will use --update-refs" not in res.out
     go, py = both(tmp_path / "linear", linear_stack, ["sync", "--dry-run"])
     for res in (go, py):

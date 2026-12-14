@@ -191,15 +191,15 @@ func runSync(cmd *cobra.Command, args []string) error {
 	blocker := updateRefsBlocker(cfg, state, heads)
 
 	if dryRun {
-		strategy := "--update-refs"
+		strategy := "--update-refs strategy"
 		if blocker != "" {
-			strategy = "--onto (fallback): " + blocker
+			strategy = "--onto strategy (" + blocker + ")"
 		}
 		major, minor, _ := git.Version()
 		actions := []string{
 			fmt.Sprintf("Would sync stack: %s", strings.Join(chain, " -> ")),
 			"",
-			fmt.Sprintf("Git %d.%d detected, will use %s strategy", major, minor, strategy),
+			fmt.Sprintf("Git %d.%d detected, will use %s", major, minor, strategy),
 		}
 		for i, b := range syncBranches {
 			actions = append(actions, fmt.Sprintf("Rebase %s onto %s", b, parents[i+1]))

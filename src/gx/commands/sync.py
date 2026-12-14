@@ -559,12 +559,12 @@ def sync(
     blocker = _update_refs_blocker(config, state, heads)
 
     if dry_run:
-        strategy = "--update-refs" if not blocker else f"--onto (fallback): {blocker}"
+        strategy = "--update-refs strategy" if not blocker else f"--onto strategy ({blocker})"
         major, minor, _ = get_git_version()
         actions = [
             f"Would sync stack: {' -> '.join(chain)}",
             "",
-            f"Git {major}.{minor} detected, will use {strategy} strategy",
+            f"Git {major}.{minor} detected, will use {strategy}",
         ]
         for i, branch in enumerate(sync_branches, 1):
             actions.append(f"Rebase {branch} onto {parents[i]}")
