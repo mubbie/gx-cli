@@ -11,7 +11,15 @@ import typer
 from rich.markup import escape
 
 from gx.utils.display import console, print_error, print_info
-from gx.utils.git import GitError, branch_ref, ensure_git_repo, get_current_branch, run_git, time_ago
+from gx.utils.git import (
+    GitError,
+    branch_ref,
+    ensure_git_repo,
+    get_current_branch,
+    local_branch_exists,
+    run_git,
+    time_ago,
+)
 from gx.utils.stack import get_descendants, get_stack_chain, load_stack_config
 
 
@@ -182,8 +190,10 @@ def _show_trunk_summary(trunk: str, branches: dict) -> None:
 def _show_untracked(current: str, trunk: str) -> None:
     console.print()
     print_info(f"Current branch ({current}) is not part of a stack.")
-    ahead, behind = _get_ahead_behind(current, trunk)
-    console.print(f"  vs {trunk}: {ahead} ahead, {behind} behind", markup=False)
+    # The detected trunk falls back to "main", which may not exist.
+    if local_branch_exists(trunk):
+        ahead, behind = _get_ahead_behind(current, trunk)
+        console.print(f"  vs {trunk}: {ahead} ahead, {behind} behind", markup=False)
     console.print()
     console.print("  Tip: Use `gx stack` to start stacking, or `gx graph` to see all branches.")
 

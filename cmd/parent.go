@@ -34,6 +34,11 @@ func runParent(cmd *cobra.Command, args []string) error {
 
 	parent := stack.Parent(current)
 	if parent == "" {
+		// The detected trunk falls back to "main", which may not exist:
+		// print nothing rather than a branch name git can't resolve.
+		if !git.LocalBranchExists(head) {
+			os.Exit(1)
+		}
 		parent = head
 	}
 	fmt.Println(parent)

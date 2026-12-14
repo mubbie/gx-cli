@@ -1324,24 +1324,28 @@ def _trunk_without_main(r: Repo) -> None:
     r.commit("f1")
 
 
-@pytest.mark.parametrize("args, shown", [
-    (["context"], None),
-    (["drift"], "Branch 'main' does not exist."),
-    (["handoff"], "Branch 'main' does not exist."),
-    (["conflicts"], "Branch 'main' does not exist."),
+@pytest.mark.parametrize("args, code, shown", [
+    (["context"], 0, "Branch:"),
+    (["view"], 0, "is not part of a stack"),
+    (["parent"], 1, None),
+    (["drift"], 1, "Branch 'main' does not exist."),
+    (["handoff"], 1, "Branch 'main' does not exist."),
+    (["conflicts"], 1, "Branch 'main' does not exist."),
 ])
-def test_commands_when_the_fallback_trunk_does_not_exist(tmp_path, args, shown):
+def test_commands_when_the_fallback_trunk_does_not_exist(tmp_path, args, code, shown):
     # With no main, master, develop or origin/HEAD the trunk falls back to
-    # "main". Go's context printed "vs main: 0 ahead, 0 behind"; drift said
-    # there was no common ancestor and handoff that there were no changes.
+    # "main". Go's context printed "vs main: 0 ahead, 0 behind", and so did
+    # view in both; drift said there was no common ancestor, handoff that
+    # there were no changes, and parent printed "main".
     go, py = both(tmp_path, _trunk_without_main, args, with_origin=False)
     for res in (go, py):
         assert "vs main" not in res.out and "No changes" not in res.out, res.out
         assert "No common ancestor" not in res.out, res.out
+        assert res.code == code, res.out
         if shown:
-            assert res.code == 1 and shown in res.out, res.out
+            assert shown in res.out, res.out
         else:
-            assert res.code == 0 and "Branch:" in res.out, res.out
+            assert res.out == "", res.out
 
 
 def test_sync_with_locked_index_changes_nothing(tmp_path):

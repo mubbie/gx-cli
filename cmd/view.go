@@ -53,8 +53,11 @@ func runView(cmd *cobra.Command, args []string) error {
 	if _, ok := cfg.Branches[current]; !ok {
 		fmt.Println()
 		ui.PrintInfo(fmt.Sprintf("Current branch (%s) is not part of a stack.", current))
-		ahead, behind := git.AheadBehind("refs/heads/"+current, git.BranchRef(trunk))
-		fmt.Printf("  vs %s: %d ahead, %d behind\n", trunk, ahead, behind)
+		// The detected trunk falls back to "main", which may not exist.
+		if git.LocalBranchExists(trunk) {
+			ahead, behind := git.AheadBehind("refs/heads/"+current, git.BranchRef(trunk))
+			fmt.Printf("  vs %s: %d ahead, %d behind\n", trunk, ahead, behind)
+		}
 		fmt.Println()
 		fmt.Println("  Tip: Use `gx stack` to start stacking, or `gx graph` to see all branches.")
 		return nil
