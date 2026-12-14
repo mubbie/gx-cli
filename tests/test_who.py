@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import os
-import subprocess
 
-import pytest
 from typer.testing import CliRunner
 
 from gx.main import app
