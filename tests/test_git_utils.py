@@ -137,3 +137,14 @@ def test_get_current_branch_with_a_tag_of_the_same_name(git_repo):
 
     subprocess.run(["git", "tag", "main"], cwd=git_repo, check=True)
     assert get_current_branch(cwd=str(git_repo)) == "main"
+
+
+def test_checkout_branch_named_like_an_option(git_repo):
+    # A branch may be named like an option; git read "-weird" as a switch.
+    import subprocess
+
+    from gx.utils.git import checkout_branch, get_current_branch
+
+    subprocess.run(["git", "update-ref", "refs/heads/-weird", "HEAD"], cwd=git_repo, check=True)
+    checkout_branch("-weird", cwd=str(git_repo))
+    assert get_current_branch(cwd=str(git_repo)) == "-weird"

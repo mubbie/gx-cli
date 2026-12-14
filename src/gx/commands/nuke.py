@@ -224,7 +224,7 @@ def nuke(
         if info["local"]:
             try:
                 flag = "-d" if info["merged"] else "-D"
-                run_git(["branch", flag, name])
+                run_git(["branch", flag, "--", name])
                 print_success(f"Deleted local branch {name}")
             except GitError as e:
                 # Keep the remote copy and the stack entry: the branch still exists.
@@ -241,7 +241,7 @@ def nuke(
                 print_success(f"Deleted remote branch origin/{name}")
             except GitError as e:
                 if "remote ref does not exist" in str(e):
-                    run_git(["branch", "-dr", f"origin/{name}"], check=False)
+                    run_git(["branch", "-dr", "--", f"origin/{name}"], check=False)
                     print_success(f"Deleted stale remote tracking ref origin/{name}")
                 else:
                     print_error(f"Failed to delete remote branch {name}: {e}")
@@ -283,7 +283,7 @@ def _nuke_orphans(dry_run: bool, yes: bool) -> None:
     failed = False
     for orphan in stack.orphans:
         try:
-            run_git(["branch", "-D", orphan.name])
+            run_git(["branch", "-D", "--", orphan.name])
         except GitError as e:
             print_error(f"Failed to delete {orphan.name}: {e}")
             failed = True

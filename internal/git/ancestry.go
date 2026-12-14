@@ -114,5 +114,9 @@ func RebaseArgs(args ...string) []string {
 	if SupportsUpdateRefs() {
 		out = append(out, "--no-update-refs")
 	}
+	if n := len(args); n > 0 {
+		// The branch to rebase comes last; keep a "-x" branch from being read as an option.
+		return append(append(out, args[:n-1]...), NotAnOption(args[n-1])...)
+	}
 	return append(out, args...)
 }

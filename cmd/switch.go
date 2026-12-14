@@ -69,7 +69,7 @@ func runSwitch(cmd *cobra.Command, args []string) error {
 	}
 
 	if len(selectable) == 1 {
-		if _, err := git.Run("switch", selectable[0].name); err != nil {
+		if _, err := git.Run("switch", "--", selectable[0].name); err != nil {
 			ui.PrintError(fmt.Sprintf("Failed to switch: %s", err))
 			return nil
 		}
@@ -83,7 +83,7 @@ func runSwitch(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	if _, err := git.Run("switch", selected); err != nil {
+	if _, err := git.Run("switch", "--", selected); err != nil {
 		ui.PrintError(fmt.Sprintf("Failed to switch: %s", err))
 		return nil
 	}

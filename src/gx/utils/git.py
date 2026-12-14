@@ -239,7 +239,16 @@ def checkout_branch(name: str, cwd: str | None = None) -> None:
     """
     if not local_branch_exists(name, cwd=cwd):
         raise GitError(f"branch '{name}' does not exist")
-    run_git(["checkout", name, "--"], cwd=cwd)
+    run_git(["checkout", *not_an_option(name), "--"], cwd=cwd)
+
+
+def not_an_option(name: str) -> list[str]:
+    """name as git arguments that are never read as an option.
+
+    A branch may be called "-x"; such names get --end-of-options (git 2.24+)
+    in front. Any other name is passed as is.
+    """
+    return ["--end-of-options", name] if name.startswith("-") else [name]
 
 
 def get_local_branch_heads(cwd: str | None = None) -> dict[str, str]:
@@ -548,7 +557,9 @@ def rebase_args(*args: str) -> list[str]:
     A user's rebase.updateRefs setting must not make a single-branch rebase
     move other branches as well.
     """
-    return ["rebase", *(["--no-update-refs"] if supports_update_refs() else []), *args]
+    # The branch to rebase comes last; keep a "-x" branch from being read as an option.
+    tail = [*args[:-1], *not_an_option(args[-1])] if args else []
+    return ["rebase", *(["--no-update-refs"] if supports_update_refs() else []), *tail]
 
 
 def rebase_in_progress(cwd: str | None = None) -> bool:

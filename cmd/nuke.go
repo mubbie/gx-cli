@@ -110,7 +110,7 @@ func runNuke(cmd *cobra.Command, args []string) error {
 			flag = "-D"
 		}
 		if git.LocalBranchExists(b) {
-			if _, err := git.Run("branch", flag, b); err != nil {
+			if _, err := git.Run("branch", flag, "--", b); err != nil {
 				// Keep the remote copy and the stack entry: the branch still exists.
 				ui.PrintError(fmt.Sprintf("Failed to delete local branch %s: %s", b, err))
 				continue
@@ -124,7 +124,7 @@ func runNuke(cmd *cobra.Command, args []string) error {
 			if _, err := git.Run("push", "origin", "--delete", "refs/heads/"+b); err == nil {
 				ui.PrintSuccess(fmt.Sprintf("Deleted remote branch origin/%s", b))
 			} else if strings.Contains(err.Error(), "remote ref does not exist") {
-				git.Run("branch", "-dr", "origin/"+b)
+				git.Run("branch", "-dr", "--", "origin/"+b)
 				ui.PrintSuccess(fmt.Sprintf("Deleted stale remote tracking ref origin/%s", b))
 			} else {
 				ui.PrintError(fmt.Sprintf("Failed to delete remote branch %s: %s", b, err))
@@ -167,7 +167,7 @@ func nukeOrphans(cmd *cobra.Command) error {
 	}
 
 	for _, o := range tree.Orphans {
-		if _, err := git.Run("branch", "-D", o.Name); err != nil {
+		if _, err := git.Run("branch", "-D", "--", o.Name); err != nil {
 			ui.PrintError(fmt.Sprintf("Failed to delete %s: %s", o.Name, err))
 		} else {
 			ui.PrintSuccess(fmt.Sprintf("Deleted %s", o.Name))

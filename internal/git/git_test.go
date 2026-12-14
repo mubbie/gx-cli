@@ -221,3 +221,18 @@ func TestCurrentBranchWithATagOfTheSameName(t *testing.T) {
 		t.Fatalf("CurrentBranch() = %q, %v; want main", got, err)
 	}
 }
+
+// A branch may be named like an option; git read "-weird" as a switch.
+func TestCheckoutABranchNamedLikeAnOption(t *testing.T) {
+	dir := setupTestRepo(t)
+	chdir(t, dir)
+	if out, err := exec.Command("git", "-C", dir, "update-ref", "refs/heads/-weird", "HEAD").CombinedOutput(); err != nil {
+		t.Fatalf("update-ref: %s", out)
+	}
+	if err := Checkout("-weird"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := CurrentBranch(); got != "-weird" {
+		t.Fatalf("on %q, want -weird", got)
+	}
+}

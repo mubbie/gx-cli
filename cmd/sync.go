@@ -646,7 +646,7 @@ func syncUpdateRefs(state *syncState) bool {
 		return false
 	}
 	state.Stopped = chain[1]
-	out, err := git.RunCombined("rebase", "--update-refs", "--onto", rootSHA, state.ForkPoints[chain[1]], tip)
+	out, err := git.RunCombined(append([]string{"rebase", "--update-refs", "--onto", rootSHA, state.ForkPoints[chain[1]]}, git.NotAnOption(tip)...)...)
 	state.forget()
 	if err != nil {
 		handleRebaseConflict(out, "gx sync --continue")

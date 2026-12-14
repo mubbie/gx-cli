@@ -37,6 +37,7 @@ from gx.utils.git import (
     get_local_branch_heads,
     integrated_remote_tips,
     is_clean_working_tree,
+    not_an_option,
     rebase_args,
     rebase_in_progress,
     run_git,
@@ -286,7 +287,8 @@ def _sync_with_update_refs(state: SyncState) -> bool:
         return False
     state.stopped_at = chain[1]
     heads, _ = state.view()
-    result = _rebase(["rebase", "--update-refs", "--onto", heads[root], state.fork_points[chain[1]], tip])
+    fork = state.fork_points[chain[1]]
+    result = _rebase(["rebase", "--update-refs", "--onto", heads[root], fork, *not_an_option(tip)])
     state.forget()
     if result.returncode != 0:
         _handle_rebase_failure(result.stdout + result.stderr, RESUME)

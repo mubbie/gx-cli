@@ -16,8 +16,18 @@ func Checkout(name string) error {
 	if !LocalBranchExists(name) {
 		return fmt.Errorf("branch '%s' does not exist", name)
 	}
-	_, err := Run("checkout", name, "--")
+	_, err := Run(append(append([]string{"checkout"}, NotAnOption(name)...), "--")...)
 	return err
+}
+
+// NotAnOption returns name as the arguments to pass to git so it is never
+// read as an option: a branch may be called "-x". Such names get
+// --end-of-options (git 2.24+) in front; any other name is passed as is.
+func NotAnOption(name string) []string {
+	if strings.HasPrefix(name, "-") {
+		return []string{"--end-of-options", name}
+	}
+	return []string{name}
 }
 
 // LocalBranchExists reports whether refs/heads/<name> exists. Unlike

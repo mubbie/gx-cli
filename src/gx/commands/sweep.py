@@ -178,7 +178,7 @@ def sweep(
         if yes or confirm_action("Delete merged branches?"):
             for b in merged:
                 try:
-                    run_git(["branch", "-d", b["name"]])
+                    run_git(["branch", "-d", "--", b["name"]])
                     print_success(f"Deleted {b['name']}")
                 except GitError as e:
                     print_error(f"Failed to delete {b['name']}: {e}")
@@ -188,7 +188,7 @@ def sweep(
         if yes or confirm_action("Delete likely squash-merged branches?"):
             for b in squash_merged:
                 try:
-                    run_git(["branch", "-D", b["name"]])
+                    run_git(["branch", "-D", "--", b["name"]])
                     print_success(f"Deleted {b['name']}")
                 except GitError as e:
                     print_error(f"Failed to delete {b['name']}: {e}")

@@ -133,7 +133,7 @@ def switch(
     if len(selectable) == 1:
         target = selectable[0]["name"]
         try:
-            run_git(["switch", target])
+            run_git(["switch", "--", target])
             print_success(f"Switched to {target}")
         except GitError as e:
             print_error(f"Failed to switch: {e}")
@@ -147,7 +147,7 @@ def switch(
         raise typer.Exit(0)
 
     try:
-        run_git(["switch", selected])
+        run_git(["switch", "--", selected])
         print_success(f"Switched to {selected}")
     except GitError as e:
         print_error(f"Failed to switch: {e}")

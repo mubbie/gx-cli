@@ -631,6 +631,46 @@ def test_sweep_deletes_merged(tmp_path):
     assert "refs/heads/open" in go.snap["refs"]
 
 
+def _dash_branches(r: Repo, merged: bool = True) -> None:
+    """Branches named like options: -merged (merged into main) and -feat (a stack on main)."""
+    r.commit("m1")
+    if merged:
+        r.git("update-ref", "refs/heads/-merged", "HEAD")
+    r.git("update-ref", "refs/heads/-feat", "HEAD")
+    r.git("checkout", "-q", "--end-of-options", "-feat", "--")
+    r.commit("f1")
+    r.stack({"-feat": "main"})
+    r.git("checkout", "-q", "main")
+    r.commit("m2")
+    r.push("main")
+
+
+@pytest.mark.parametrize("args", [
+    ["sweep", "--yes"],
+    ["nuke", "--yes", "--", "-merged"],
+    ["nuke", "--yes", "--", "-feat"],
+    ["switch"],
+    ["up"],
+    ["sync", "--no-fetch", "--", "main", "-feat"],
+])
+def test_branches_named_like_options(tmp_path, args):
+    # git branch -d / switch / checkout / rebase read "-merged" as an option.
+    def setup(r: Repo) -> None:
+        _dash_branches(r, merged=args[0] in ("sweep", "nuke"))
+
+    go, py = both(tmp_path, setup, args, stdin="y\n")
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert "unknown switch" not in res.out and "unknown option" not in res.out, res.out
+    if args[0] in ("sweep", "nuke"):
+        gone = args[-1] if args[0] == "nuke" else "-merged"
+        assert f"refs/heads/{gone} " not in go.snap["refs"], go.out
+    if args[0] in ("switch", "up"):
+        assert go.snap["head"] == "refs/heads/-feat", go.out
+    if args[0] == "sync":
+        assert go.repo.subjects("-feat", "main") == ["f1"]
+
+
 def _locked_and_protected(r: Repo) -> None:
     """A merged branch checked out in another worktree, and a remote that refuses deletions."""
     r.branch("locked", "main")

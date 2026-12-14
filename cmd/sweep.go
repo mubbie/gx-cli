@@ -136,7 +136,7 @@ func runSweep(cmd *cobra.Command, args []string) error {
 
 	if len(merged) > 0 && (yes || ui.Confirm("Delete merged branches?")) {
 		for _, b := range merged {
-			if _, err := git.Run("branch", "-d", b); err != nil {
+			if _, err := git.Run("branch", "-d", "--", b); err != nil {
 				ui.PrintError(fmt.Sprintf("Failed to delete %s: %s", b, err))
 			} else {
 				ui.PrintSuccess(fmt.Sprintf("Deleted %s", b))
@@ -146,7 +146,7 @@ func runSweep(cmd *cobra.Command, args []string) error {
 
 	if len(squashMerged) > 0 && (yes || ui.Confirm("Delete likely squash-merged branches?")) {
 		for _, b := range squashMerged {
-			if _, err := git.Run("branch", "-D", b); err != nil {
+			if _, err := git.Run("branch", "-D", "--", b); err != nil {
 				ui.PrintError(fmt.Sprintf("Failed to delete %s: %s", b, err))
 			} else {
 				ui.PrintSuccess(fmt.Sprintf("Deleted %s", b))
