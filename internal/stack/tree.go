@@ -37,12 +37,14 @@ func BuildTree() *BranchStack {
 	}
 
 	// Get all local branches with SHAs
-	output := git.RunUnchecked("for-each-ref", "--format=%(refname:short)\t%(objectname)", "refs/heads/")
+	// Full ref names: %(refname:short) turns a branch into "heads/<name>"
+	// when a tag has the same name, and the branch would drop out of the tree.
+	output := git.RunUnchecked("for-each-ref", "--format=%(refname)\t%(objectname)", "refs/heads/")
 	branchSHAs := make(map[string]string)
 	for _, line := range strings.Split(output, "\n") {
 		parts := strings.SplitN(line, "\t", 2)
-		if len(parts) == 2 && parts[0] != "" {
-			branchSHAs[parts[0]] = parts[1]
+		if name, ok := strings.CutPrefix(parts[0], "refs/heads/"); ok && len(parts) == 2 && name != "" {
+			branchSHAs[name] = parts[1]
 		}
 	}
 

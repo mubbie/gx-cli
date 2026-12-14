@@ -29,8 +29,10 @@ from gx.utils.git import (
 
 
 def _get_local_branches() -> list[str]:
-    output = run_git(["branch", "--format=%(refname:short)"])
-    return [b.strip() for b in output.splitlines() if b.strip()]
+    # Full ref names: %(refname:short) turns a branch into "heads/<name>"
+    # when a tag has the same name.
+    output = run_git(["for-each-ref", "--format=%(refname)", "refs/heads/"])
+    return [ref[len("refs/heads/"):] for ref in output.splitlines() if ref.startswith("refs/heads/")]
 
 
 def _get_branch_info(branch: str) -> dict:
@@ -88,11 +90,12 @@ def _resolve_branches(pattern: str) -> list[str]:
     # Also check remote branches if no local matches
     if not matches:
         try:
-            remote_output = run_git(["branch", "-r", "--format=%(refname:short)"])
+            remote_output = run_git(["for-each-ref", "--format=%(refname)", "refs/remotes/origin/"])
+            prefix = "refs/remotes/origin/"
             remote_branches = [
-                b.strip().replace("origin/", "", 1)
-                for b in remote_output.splitlines()
-                if b.strip() and "HEAD" not in b
+                ref[len(prefix):]
+                for ref in remote_output.splitlines()
+                if ref.startswith(prefix) and ref != prefix + "HEAD"
             ]
             matches = fnmatch.filter(remote_branches, pattern)
         except GitError:

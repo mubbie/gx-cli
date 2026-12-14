@@ -17,8 +17,8 @@ from gx.utils.git import (
 
 def _get_branches_with_info() -> list[dict]:
     """Get all local branches with metadata."""
-    fmt = "%(refname:short)\t%(authordate:iso8601)\t%(authorname)\t%(objectname:short)"
-    output = run_git(["branch", f"--format={fmt}", "--sort=-committerdate"])
+    fmt = "%(refname)\t%(authordate:iso8601)\t%(authorname)\t%(objectname:short)"
+    output = run_git(["for-each-ref", f"--format={fmt}", "--sort=-committerdate", "refs/heads/"])
     if not output:
         return []
 
@@ -32,12 +32,13 @@ def _get_branches_with_info() -> list[dict]:
         parts = line.split("\t", 3)
         if len(parts) < 4:
             continue
+        name = parts[0][len("refs/heads/"):]
         branches.append({
-            "name": parts[0],
+            "name": name,
             "date": parts[1],
             "author": parts[2],
             "hash": parts[3],
-            "current": parts[0] == current,
+            "current": name == current,
         })
     return branches
 

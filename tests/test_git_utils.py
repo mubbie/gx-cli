@@ -63,3 +63,11 @@ def test_git_never_waits_for_an_editor(git_repo, monkeypatch):
         monkeypatch.setenv(var, "sh -c 'sleep 60'")
     result = gitmod.run_git_process(["commit", "--amend"], cwd=str(git_repo), timeout=20)
     assert result.returncode == 0, result.stderr
+
+
+def test_branch_exists_never_glob_matches(git_repo):
+    _git(["branch", "feature-x"], git_repo)
+    _git(["tag", "v1"], git_repo)
+    assert gitmod.branch_exists("feature-x", cwd=str(git_repo))
+    assert not gitmod.branch_exists("feature-*", cwd=str(git_repo))
+    assert not gitmod.branch_exists("v1", cwd=str(git_repo))

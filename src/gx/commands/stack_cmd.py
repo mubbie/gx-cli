@@ -42,8 +42,8 @@ def _is_valid_branch_name(name: str) -> bool:
 
 def _pick_parent() -> str | None:
     """Interactive parent branch picker."""
-    fmt = "%(refname:short)\t%(authordate:iso8601)\t%(authorname)"
-    output = run_git(["branch", f"--format={fmt}", "--sort=-committerdate"])
+    fmt = "%(refname)\t%(authordate:iso8601)\t%(authorname)"
+    output = run_git(["for-each-ref", f"--format={fmt}", "--sort=-committerdate", "refs/heads/"])
     if not output:
         print_info("No branches available.")
         return None
@@ -52,7 +52,7 @@ def _pick_parent() -> str | None:
     for line in output.splitlines():
         parts = line.split("\t", 2)
         if len(parts) >= 3:
-            branches.append({"name": parts[0], "date": parts[1], "author": parts[2]})
+            branches.append({"name": parts[0][len("refs/heads/"):], "date": parts[1], "author": parts[2]})
 
     query = ""
     while True:
@@ -151,7 +151,8 @@ def stack(
 
     # Create the branch
     try:
-        run_git(["checkout", "-b", new_branch, parent])
+        # refs/heads/: a tag with the parent's name would otherwise win.
+        run_git(["checkout", "-b", new_branch, f"refs/heads/{parent}"])
     except GitError as e:
         print_error(f"Failed to create branch: {e}")
         raise typer.Exit(1)

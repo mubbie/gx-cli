@@ -46,18 +46,18 @@ func runSweep(cmd *cobra.Command, args []string) error {
 	}
 
 	// Squash-merged detection
-	allOut := git.RunUnchecked("branch", "--format=%(refname:short)")
+	allOut := git.RunUnchecked("for-each-ref", "--format=%(refname)", "refs/heads/")
 	mergedSet := map[string]bool{}
 	for _, b := range merged {
 		mergedSet[b] = true
 	}
 	var squashMerged []string
 	for _, line := range strings.Split(allOut, "\n") {
-		name := strings.TrimSpace(line)
+		name := strings.TrimPrefix(strings.TrimSpace(line), "refs/heads/")
 		if name == "" || name == head || name == current || mergedSet[name] {
 			continue
 		}
-		cherry := git.RunUnchecked("cherry", head, name)
+		cherry := git.RunUnchecked("cherry", "refs/heads/"+head, "refs/heads/"+name)
 		if cherry == "" {
 			continue
 		}

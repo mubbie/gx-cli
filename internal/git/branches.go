@@ -7,27 +7,24 @@ import (
 
 // ResolveBranches resolves a branch name or glob pattern to matching branch names.
 func ResolveBranches(pattern string) []string {
-	out := RunUnchecked("branch", "--format=%(refname:short)")
+	// Full ref names: %(refname:short) turns a branch into "heads/<name>"
+	// when a tag has the same name.
+	out := RunUnchecked("for-each-ref", "--format=%(refname)", "refs/heads/")
 	seen := make(map[string]bool)
 	var all []string
-	for _, b := range strings.Split(out, "\n") {
-		b = strings.TrimSpace(b)
-		if b != "" {
+	for _, ref := range strings.Split(out, "\n") {
+		b, ok := strings.CutPrefix(strings.TrimSpace(ref), "refs/heads/")
+		if ok && b != "" {
 			all = append(all, b)
 			seen[b] = true
 		}
 	}
 
 	// Also check remote-only branches
-	remoteOut := RunUnchecked("branch", "-r", "--format=%(refname:short)")
-	for _, b := range strings.Split(remoteOut, "\n") {
-		b = strings.TrimSpace(b)
-		if b == "" {
-			continue
-		}
-		// Strip "origin/" prefix
-		name := strings.TrimPrefix(b, "origin/")
-		if name == "HEAD" || seen[name] {
+	remoteOut := RunUnchecked("for-each-ref", "--format=%(refname)", "refs/remotes/origin/")
+	for _, ref := range strings.Split(remoteOut, "\n") {
+		name, ok := strings.CutPrefix(strings.TrimSpace(ref), "refs/remotes/origin/")
+		if !ok || name == "" || name == "HEAD" || seen[name] {
 			continue
 		}
 		all = append(all, name)
@@ -56,12 +53,10 @@ func ResolveBranches(pattern string) []string {
 // It uses --format so the "* " (current) and "+ " (checked out in another
 // worktree) markers of the default output never leak into branch names.
 func MergedBranches(into string) map[string]bool {
-	out := RunUnchecked("branch", "--merged", into, "--format=%(refname:short)")
+	out := RunUnchecked("for-each-ref", "--merged", "refs/heads/"+into, "--format=%(refname)", "refs/heads/")
 	set := make(map[string]bool)
 	for _, line := range strings.Split(out, "\n") {
-		name := strings.TrimSpace(line)
-		// Skip blank lines and pseudo-entries like "(HEAD detached at abc123)".
-		if name != "" && !strings.HasPrefix(name, "(") {
+		if name, ok := strings.CutPrefix(strings.TrimSpace(line), "refs/heads/"); ok && name != "" {
 			set[name] = true
 		}
 	}

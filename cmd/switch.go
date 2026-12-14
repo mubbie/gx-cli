@@ -92,14 +92,15 @@ func runSwitch(cmd *cobra.Command, args []string) error {
 }
 
 func getBranches() []branchInfo {
-	out := git.RunUnchecked("branch", "--format=%(refname:short)\t%(authordate:iso8601)\t%(authorname)", "--sort=-committerdate")
+	out := git.RunUnchecked("for-each-ref", "--format=%(refname)\t%(authordate:iso8601)\t%(authorname)", "--sort=-committerdate", "refs/heads/")
 	current, _ := git.CurrentBranch()
 	var branches []branchInfo
 	for _, line := range strings.Split(out, "\n") {
 		parts := strings.SplitN(line, "\t", 3)
-		if len(parts) < 3 || parts[0] == "" {
+		if len(parts) < 3 || !strings.HasPrefix(parts[0], "refs/heads/") {
 			continue
 		}
+		parts[0] = strings.TrimPrefix(parts[0], "refs/heads/")
 		branches = append(branches, branchInfo{
 			name:    parts[0],
 			date:    parts[1],

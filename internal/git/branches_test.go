@@ -88,3 +88,15 @@ func TestMergedBranchesWithLinkedWorktree(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteBranchExistsIsExact(t *testing.T) {
+	dir := setupTestRepo(t)
+	chdir(t, dir)
+	gitIn(t, dir, "update-ref", "refs/remotes/origin/feature-x", "HEAD")
+	if !RemoteBranchExists("feature-x") {
+		t.Fatal("feature-x not found")
+	}
+	if RemoteBranchExists("feature-*") {
+		t.Fatal("a pattern matched as if it were a branch name")
+	}
+}

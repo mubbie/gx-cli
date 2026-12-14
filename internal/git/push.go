@@ -2,14 +2,20 @@ package git
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 )
 
-// Checkout switches to a branch. The trailing "--" makes git treat name as a
-// revision only: without it, a name that is not a branch but matches a file
-// or directory would silently overwrite uncommitted changes to that path.
+// Checkout switches to a local branch. The trailing "--" makes git treat name
+// as a revision only: without it, a name that is not a branch but matches a
+// file or directory would silently overwrite uncommitted changes to that
+// path. A name that is not a local branch is refused: git would otherwise
+// detach HEAD at a tag of that name.
 func Checkout(name string) error {
+	if !LocalBranchExists(name) {
+		return fmt.Errorf("branch '%s' does not exist", name)
+	}
 	_, err := Run("checkout", name, "--")
 	return err
 }

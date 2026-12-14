@@ -55,7 +55,7 @@ def _get_merged_branches(head_branch: str) -> list[dict]:
 
 def _get_squash_merged_branches(head_branch: str, already_merged: set[str]) -> list[dict]:
     """Detect branches that were squash-merged using git cherry."""
-    output = run_git(["branch", "--format=%(refname:short)"], check=False)
+    output = run_git(["for-each-ref", "--format=%(refname)", "refs/heads/"], check=False)
     if not output:
         return []
 
@@ -67,13 +67,13 @@ def _get_squash_merged_branches(head_branch: str, already_merged: set[str]) -> l
 
     candidates = []
     for line in output.splitlines():
-        name = line.strip()
+        name = line.strip()[len("refs/heads/"):]
         if not name or name == head_branch or name == current or name in already_merged:
             continue
 
         # Use git cherry to check if all commits have equivalents on head
         try:
-            cherry_output = run_git(["cherry", head_branch, name], check=False)
+            cherry_output = run_git(["cherry", f"refs/heads/{head_branch}", f"refs/heads/{name}"], check=False)
         except GitError:
             continue
 

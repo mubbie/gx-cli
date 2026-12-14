@@ -216,10 +216,11 @@ func BranchExists(name string) bool {
 	return err == nil
 }
 
-// RemoteBranchExists checks if a remote branch exists.
+// RemoteBranchExists checks if the remote-tracking ref origin/<name> exists.
+// The name is matched exactly, never as a glob.
 func RemoteBranchExists(name string) bool {
-	out := RunUnchecked("branch", "-r", "--list", "origin/"+name)
-	return strings.TrimSpace(out) != ""
+	_, err := Run("rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+name)
+	return err == nil
 }
 
 // IsClean returns true if the working tree has no uncommitted changes.

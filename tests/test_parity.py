@@ -785,6 +785,57 @@ def test_argument_handling(tmp_path, args):
 
 
 # ---------------------------------------------------------------------------
+# branch names that are also tags
+# ---------------------------------------------------------------------------
+
+def test_down_never_detaches_onto_a_tag(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.branch("B", "A", "b1")
+        r.stack({"A": "main", "B": "A"})
+        r.git("tag", "A", "main")
+        r.git("branch", "-q", "-D", "A")
+
+    go, _ = both(tmp_path, setup, ["down"])
+    assert go.code == 1
+    assert go.snap["head"] == "refs/heads/B"
+
+
+def test_graph_shows_branches_named_like_tags(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.stack({"A": "main"})
+        r.git("tag", "A", "main")
+
+    go, py = both(tmp_path, setup, ["graph"])
+    for res in (go, py):
+        assert res.code == 0
+        assert "A" in res.out.split("main", 1)[1]
+
+
+def test_stack_starts_from_the_branch_not_a_tag(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.git("tag", "A", "main")
+        r.git("checkout", "-q", "A")
+
+    go, _ = both(tmp_path, setup, ["stack", "B", "A"])
+    assert go.code == 0, go.out
+    assert go.repo.git("rev-parse", "B") == go.repo.git("rev-parse", "refs/heads/A")
+
+
+def test_sweep_deletes_merged_branch_named_like_a_tag(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("done", "main")
+        r.git("tag", "done", "main")
+        r.git("checkout", "-q", "main")
+
+    go, _ = both(tmp_path, setup, ["sweep", "--yes"])
+    assert go.code == 0, go.out
+    assert "refs/heads/done" not in go.snap["refs"]
+
+
+# ---------------------------------------------------------------------------
 # non-interactive git
 # ---------------------------------------------------------------------------
 

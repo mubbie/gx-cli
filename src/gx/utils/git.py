@@ -231,8 +231,11 @@ def checkout_branch(name: str, cwd: str | None = None) -> None:
 
     The trailing "--" makes git treat name as a revision only: without it, a
     name that is not a branch but matches a file or directory would silently
-    overwrite uncommitted changes to that path.
+    overwrite uncommitted changes to that path. A name that is not a local
+    branch is refused: git would otherwise detach HEAD at a tag of that name.
     """
+    if not local_branch_exists(name, cwd=cwd):
+        raise GitError(f"branch '{name}' does not exist")
     run_git(["checkout", name, "--"], cwd=cwd)
 
 
@@ -347,11 +350,9 @@ def force_push_branches(
 
 
 def branch_exists(name: str, remote: bool = False, cwd: str | None = None) -> bool:
-    if remote:
-        result = run_git(["branch", "-r", "--list", f"origin/{name}"], cwd=cwd, check=False)
-    else:
-        result = run_git(["branch", "--list", name], cwd=cwd, check=False)
-    return len(result.strip()) > 0
+    """True if refs/heads/<name> (or refs/remotes/origin/<name>) exists. Never a glob match."""
+    ref = f"refs/remotes/origin/{name}" if remote else f"refs/heads/{name}"
+    return bool(run_git(["rev-parse", "--verify", "--quiet", ref], cwd=cwd, check=False))
 
 
 def get_merged_branches(into: str, cwd: str | None = None) -> set[str]:
@@ -360,12 +361,11 @@ def get_merged_branches(into: str, cwd: str | None = None) -> set[str]:
     Uses --format so the "* " (current) and "+ " (checked out in another
     worktree) markers of the default output never leak into branch names.
     """
-    output = run_git(["branch", "--merged", into, "--format=%(refname:short)"], cwd=cwd, check=False)
-    return {
-        name.strip()
-        for name in output.splitlines()
-        if name.strip() and not name.strip().startswith("(")
-    }
+    output = run_git(
+        ["for-each-ref", "--merged", f"refs/heads/{into}", "--format=%(refname)", "refs/heads/"],
+        cwd=cwd, check=False,
+    )
+    return {ref.strip()[len("refs/heads/"):] for ref in output.splitlines() if ref.strip().startswith("refs/heads/")}
 
 
 def get_merge_base(branch_a: str, branch_b: str, cwd: str | None = None) -> str:
