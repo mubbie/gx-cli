@@ -2,12 +2,14 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/mubbie/gx-cli/internal/ui"
 	"github.com/spf13/pflag"
 )
 
@@ -39,8 +41,14 @@ func runGx(t *testing.T, dir string, args ...string) error {
 	}
 	defer os.Chdir(orig)
 	resetFlags()
+	ui.ResetErrorPrinted()
 	rootCmd.SetArgs(args)
-	return rootCmd.Execute()
+	err := rootCmd.Execute()
+	if err == nil && ui.ErrorPrinted() {
+		// The binary exits 1 in this case (see Execute).
+		err = errors.New("gx " + strings.Join(args, " ") + " reported an error")
+	}
+	return err
 }
 
 // resetFlags restores every flag to its default. Cobra keeps parsed flag

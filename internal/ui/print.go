@@ -13,6 +13,12 @@ func ErrorPrinted() bool {
 	return errorPrinted.Load()
 }
 
+// ResetErrorPrinted clears the flag set by PrintError (used by tests that run
+// several commands in one process).
+func ResetErrorPrinted() {
+	errorPrinted.Store(false)
+}
+
 // PrintSuccess prints a green success message.
 func PrintSuccess(msg string) {
 	fmt.Println(SuccessStyle.Render("OK") + " " + msg)
