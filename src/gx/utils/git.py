@@ -209,27 +209,6 @@ def get_merge_base(branch_a: str, branch_b: str, cwd: str | None = None) -> str:
     return run_git(["merge-base", branch_a, branch_b], cwd=cwd)
 
 
-def get_reflog_entries(n: int = 20, cwd: str | None = None) -> list[dict]:
-    fmt = "%H%n%gd%n%gs%n%gD%n%ci"
-    try:
-        output = run_git(["reflog", f"--format={fmt}", "-n", str(n)], cwd=cwd)
-    except GitError:
-        return []
-    entries = []
-    lines = output.splitlines()
-    i = 0
-    while i + 4 < len(lines):
-        entries.append({
-            "hash": lines[i],
-            "ref": lines[i + 1],
-            "action": lines[i + 2],
-            "description": lines[i + 3],
-            "timestamp": lines[i + 4],
-        })
-        i += 5
-    return entries
-
-
 def is_commit_pushed(ref: str = "HEAD", cwd: str | None = None) -> bool:
     """Check if a commit exists on the remote tracking branch."""
     try:

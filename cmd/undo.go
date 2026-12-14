@@ -16,6 +16,7 @@ import (
 const (
 	undoMergeConflict = "merge_conflict"
 	undoRebase        = "rebase"
+	undoCherryPick    = "cherry_pick"
 	undoStage         = "stage"
 	undoAmend         = "amend"
 	undoMergeCommit   = "merge_commit"
@@ -42,8 +43,13 @@ func init() {
 type undoState struct {
 	Type      string
 	Desc      string
-	Command   string
+	Command   string   // shown to the user
+	Args      []string // git arguments actually run
 	ActionMsg string
+}
+
+func newUndoState(typ, desc, actionMsg string, args ...string) *undoState {
+	return &undoState{Type: typ, Desc: desc, Command: "git " + strings.Join(args, " "), Args: args, ActionMsg: actionMsg}
 }
 
 func detectUndoState() *undoState {
@@ -54,42 +60,60 @@ func detectUndoState() *undoState {
 
 	// Priority 1: Merge conflict
 	if git.FileExists(filepath.Join(gitDir, git.MergeHeadPath)) {
-		return &undoState{undoMergeConflict, "merge conflict in progress", "git merge --abort", "Abort the merge. Returns to pre-merge state."}
+		return newUndoState(undoMergeConflict, "merge conflict in progress", "Abort the merge. Returns to pre-merge state.", "merge", "--abort")
 	}
 
 	// Priority 2: Rebase
 	if git.DirExists(filepath.Join(gitDir, git.RebaseMergePath)) || git.DirExists(filepath.Join(gitDir, git.RebaseApplyPath)) {
-		return &undoState{undoRebase, "rebase in progress", "git rebase --abort", "Abort the rebase. Returns to pre-rebase state."}
+		return newUndoState(undoRebase, "rebase in progress", "Abort the rebase. Returns to pre-rebase state.", "rebase", "--abort")
+	}
+
+	if git.FileExists(filepath.Join(gitDir, git.CherryPickHeadPath)) {
+		return newUndoState(undoCherryPick, "cherry-pick in progress", "Abort the cherry-pick. Returns to pre-cherry-pick state.", "cherry-pick", "--abort")
 	}
 
 	// Priority 3: Staged files
 	staged := git.RunUnchecked("diff", "--cached", "--name-only")
 	if staged != "" {
 		count := len(strings.Split(staged, "\n"))
-		return &undoState{undoStage, fmt.Sprintf("%d staged file%s", count, ui.Plural(count)), "git reset HEAD", "Unstage all files. Changes stay in your working tree."}
+		return newUndoState(undoStage, fmt.Sprintf("%d staged file%s", count, ui.Plural(count)), "Unstage all files. Changes stay in your working tree.", "reset", "-q", "HEAD")
 	}
 
-	// Priority 4+: Reflog
-	reflog, _ := git.Lines("reflog", "--format=%gs", "-n", "10")
-	for _, action := range reflog {
-		if strings.Contains(strings.ToLower(action), "amend") {
-			return &undoState{undoAmend, "amended commit", "git reset --soft HEAD@{1}", "Restore pre-amend state. Your changes will be preserved."}
-		}
-		if strings.HasPrefix(strings.ToLower(action), "commit") {
-			_, short, msg, _, date := git.LastCommit()
-			if short == "" {
-				continue
-			}
-			// Check merge commit
-			parents := git.RunUnchecked("rev-list", "--parents", "-n", "1", "HEAD")
-			if len(strings.Fields(parents)) > 2 {
-				return &undoState{undoMergeCommit, fmt.Sprintf("merge commit \"%s\" (%s)", msg, short), "git reset --hard HEAD~1", "Reset to before the merge commit. WARNING: hard reset."}
-			}
-			return &undoState{undoCommit, fmt.Sprintf("commit \"%s\" (%s, %s)", msg, short, git.TimeAgo(date)), "git reset --soft HEAD~1", "Soft reset to previous commit. Your changes will be preserved in staging."}
-		}
-		continue
+	// Priority 4: the newest reflog entry of the current branch (of HEAD when
+	// detached). Only that entry describes the commit HEAD points at now:
+	// older entries may belong to other branches (checkouts are logged in
+	// HEAD's reflog), so resetting to them would move this branch somewhere
+	// unrelated.
+	ref, short := "HEAD", "HEAD"
+	if branch, err := git.CurrentBranch(); err == nil {
+		ref, short = "refs/heads/"+branch, branch
 	}
-	return nil
+	action := strings.ToLower(git.RunUnchecked("reflog", "show", "--format=%gs", "-n", "1", ref, "--"))
+	isCommit := strings.HasPrefix(action, "commit")
+	isMerge := strings.HasPrefix(action, "merge ")
+	if (!isCommit && !isMerge) || strings.HasPrefix(action, "commit (initial)") {
+		return nil
+	}
+	_, shortHash, msg, _, date := git.LastCommit()
+	if shortHash == "" {
+		return nil
+	}
+	parents := strings.Fields(git.RunUnchecked("rev-list", "--parents", "-n", "1", "HEAD"))
+	if len(parents) > 2 {
+		return newUndoState(undoMergeCommit, fmt.Sprintf("merge commit \"%s\" (%s)", msg, shortHash),
+			"Reset to before the merge commit. Uncommitted changes are kept; git refuses if they would be overwritten.",
+			"reset", "--keep", "HEAD~1")
+	}
+	if strings.HasPrefix(action, "commit (amend)") {
+		return &undoState{undoAmend, "amended commit", "git reset --soft " + short + "@{1}",
+			[]string{"reset", "--soft", ref + "@{1}"}, "Restore pre-amend state. Your changes will be preserved."}
+	}
+	if isMerge || len(parents) < 2 {
+		// A fast-forward merge or a root commit: there is no single commit to drop.
+		return nil
+	}
+	return newUndoState(undoCommit, fmt.Sprintf("commit \"%s\" (%s, %s)", msg, shortHash, git.TimeAgo(date)),
+		"Soft reset to previous commit. Your changes will be preserved in staging.", "reset", "--soft", "HEAD~1")
 }
 
 func runUndo(cmd *cobra.Command, args []string) error {
@@ -132,15 +156,26 @@ func runUndo(cmd *cobra.Command, args []string) error {
 	}
 
 	preRef := git.RunUnchecked("rev-parse", "HEAD")
+	indexTree := ""
+	if state.Type == undoStage {
+		// Remember the exact index so redo can restore it.
+		indexTree = git.RunUnchecked("write-tree")
+	}
 
-	parts := strings.Fields(strings.TrimPrefix(state.Command, "git "))
-	if _, err := git.Run(parts...); err != nil {
+	if _, err := git.Run(state.Args...); err != nil {
 		ui.PrintError(fmt.Sprintf("Undo failed: %s", err))
 		return nil
 	}
 
 	postRef := git.RunUnchecked("rev-parse", "HEAD")
-	saveUndoHistory(state.Type, "Undo "+state.Desc, state.Command, preRef, postRef)
+	saveUndoHistory(undoEntry{
+		Action:    state.Type,
+		Desc:      "Undo " + state.Desc,
+		Command:   state.Command,
+		PreRef:    preRef,
+		PostRef:   postRef,
+		IndexTree: indexTree,
+	})
 
 	fmt.Println()
 	switch state.Type {
@@ -153,6 +188,8 @@ func runUndo(cmd *cobra.Command, args []string) error {
 		ui.PrintSuccess("Merge aborted. Working tree restored to pre-merge state.")
 	case undoRebase:
 		ui.PrintSuccess("Rebase aborted. Working tree restored to pre-rebase state.")
+	case undoCherryPick:
+		ui.PrintSuccess("Cherry-pick aborted.")
 	case undoAmend:
 		ui.PrintSuccess("Restored pre-amend state.")
 	case undoMergeCommit:
@@ -195,6 +232,15 @@ func runRedo(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
+	if last.Action == undoMergeConflict || last.Action == undoRebase || last.Action == undoCherryPick {
+		ui.PrintInfo("An aborted merge, rebase or cherry-pick can't be redone. Start it again with git.")
+		return nil
+	}
+	if last.PreRef == "" {
+		ui.PrintError("Cannot redo. No pre-state reference found.")
+		return nil
+	}
+
 	fmt.Println()
 	fmt.Printf("%s %s\n", ui.BoldStyle.Render("Redoing:"), last.Desc)
 
@@ -203,29 +249,23 @@ func runRedo(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	if last.PreRef == "" {
-		ui.PrintError("Cannot redo. No pre-state reference found.")
+	// None of these touch uncommitted changes in the working tree: --soft
+	// leaves it alone, --keep refuses instead of overwriting local edits, and
+	// read-tree only replaces the index.
+	var redoArgs []string
+	switch {
+	case last.Action == undoStage && last.IndexTree != "":
+		redoArgs = []string{"read-tree", last.IndexTree}
+	case last.Action == undoStage:
+		redoArgs = []string{"add", "-A"}
+	case last.Action == undoMergeCommit:
+		redoArgs = []string{"reset", "--keep", last.PreRef}
+	default:
+		redoArgs = []string{"reset", "--soft", last.PreRef}
+	}
+	if _, err := git.Run(redoArgs...); err != nil {
+		ui.PrintError(fmt.Sprintf("Redo failed: %s", err))
 		return nil
-	}
-
-	if !git.IsClean() {
-		ui.PrintWarning("You have uncommitted changes that would be lost by redo.")
-		if !ui.Confirm("Proceed anyway?") {
-			ui.PrintInfo("Cancelled.")
-			return nil
-		}
-	}
-
-	if last.Action == "stage" {
-		if _, err := git.Run("add", "-A"); err != nil {
-			ui.PrintError(fmt.Sprintf("Redo failed: %s", err))
-			return nil
-		}
-	} else {
-		if _, err := git.Run("reset", "--hard", last.PreRef); err != nil {
-			ui.PrintError(fmt.Sprintf("Redo failed: %s", err))
-			return nil
-		}
 	}
 
 	last.Undone = true
@@ -245,6 +285,7 @@ type undoEntry struct {
 	Command   string `json:"undo_command"`
 	PreRef    string `json:"pre_state_ref"`
 	PostRef   string `json:"post_state_ref"`
+	IndexTree string `json:"index_tree,omitempty"`
 	Undone    bool   `json:"undone"`
 }
 
@@ -297,17 +338,9 @@ func saveUndoEntries(entries []undoEntry) {
 	os.Rename(tmp, path)
 }
 
-func saveUndoHistory(action, desc, command, preRef, postRef string) {
-	entries := loadUndoHistory()
-	entries = append(entries, undoEntry{
-		Timestamp: time.Now().UTC().Format(time.RFC3339),
-		Action:    action,
-		Desc:      desc,
-		Command:   command,
-		PreRef:    preRef,
-		PostRef:   postRef,
-	})
-	saveUndoEntries(entries)
+func saveUndoHistory(entry undoEntry) {
+	entry.Timestamp = time.Now().UTC().Format(time.RFC3339)
+	saveUndoEntries(append(loadUndoHistory(), entry))
 }
 
 func safeShort(s string, n int) string {
