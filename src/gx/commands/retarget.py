@@ -144,9 +144,7 @@ def retarget(
     # No timeout: killing a rebase half-way leaves the repo mid-operation.
     result = run_git_process(["rebase", "--onto", remote_target, old_parent_ref, branch])
     if result.returncode != 0:
-        _handle_rebase_failure(result.stdout + result.stderr, [branch])
-        if _rebase_in_progress():
-            console.print(f"    3. Run: gx retarget {branch} {new_target}")
+        _handle_rebase_failure(result.stdout + result.stderr, f"gx retarget {branch} {new_target}")
         raise typer.Exit(1)
 
     # Push

@@ -2,19 +2,21 @@ package cmd
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/mubbie/gx-cli/internal/git"
 	"github.com/mubbie/gx-cli/internal/ui"
 )
 
-// handleRebaseConflict prints conflict info and resolution steps. When git
+// handleRebaseConflict prints conflict info and resolution steps, ending
+// with next (the gx command that picks up where this one stopped). When git
 // refused to start the rebase at all (a locked index, a failing pre-rebase
 // hook, an unknown upstream) there is nothing to continue, so it prints
 // git's output instead of conflict instructions.
-func handleRebaseConflict(remaining []string, output string) {
+func handleRebaseConflict(output, next string) {
 	if !git.RebaseInProgress() {
-		ui.PrintError("Rebase failed before it started. Nothing was changed.")
+		ui.PrintError("Rebase failed before it started.")
 		if output != "" {
 			fmt.Println()
 			for _, line := range strings.Split(output, "\n") {
@@ -37,10 +39,18 @@ func handleRebaseConflict(remaining []string, output string) {
 	}
 	fmt.Println("  To resolve:")
 	fmt.Println("    1. Fix the conflicts in the listed files")
-	fmt.Println("    2. Run: git add . && git rebase --continue")
-	if len(remaining) > 1 {
-		fmt.Printf("    3. Run: gx sync %s\n", strings.Join(remaining, " "))
+	fmt.Println("    2. Run: git add <files> && git rebase --continue")
+	fmt.Printf("    3. Run: %s\n", next)
+	fmt.Println("  To give up instead: git rebase --abort")
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
 	}
+	sort.Strings(keys)
+	return keys
 }
 
 // requireBranch checks we're in a repo and returns current branch.

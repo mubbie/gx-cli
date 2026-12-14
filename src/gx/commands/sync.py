@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import List, Optional
 
 import typer
@@ -22,87 +25,212 @@ from gx.utils.git import (
     GitError,
     check_upstream,
     checkout_branch,
+    count_commits,
     ensure_git_repo,
     force_push_args,
     force_push_branches,
+    fork_point,
     get_current_branch,
     get_git_dir,
     get_git_version,
     get_local_branch_heads,
     integrated_remote_tips,
+    is_ancestor,
     is_clean_working_tree,
+    rebase_args,
+    rebase_in_progress,
     run_git,
     run_git_process,
     supports_update_refs,
+    worktree_branches,
 )
 from gx.utils.stack import (
+    cycle_from,
     get_children_config,
     get_descendants,
     get_parent_config,
+    get_parent_head_config,
     get_stack_chain,
     load_stack_config,
     save_stack_config,
     topo_sort,
 )
 
+RESUME = "gx sync --continue"
+
+
+@dataclass
+class SyncState:
+    """Everything needed to finish a sync that stopped on a conflict.
+
+    Saved in the worktree's git dir, next to the stopped rebase, and removed
+    once the sync completes. old_heads holds every chain branch as it was
+    before the sync; fork_points holds, per branch, the commit after which
+    its own commits start (only commits after it are moved onto the parent).
+    """
+
+    chain: list[str]
+    parents: list[str]
+    old_heads: dict[str, str]
+    fork_points: dict[str, str] = field(default_factory=dict)
+    leases: dict[str, str] = field(default_factory=dict)
+    original_branch: str = ""
+    original_sha: str = ""
+    stopped_at: str = ""
+    pushed: list[str] = field(default_factory=list)
+    # Set when a rebase finished but left a branch somewhere unexpected;
+    # nothing more may be pushed then. Not saved.
+    failed: bool = False
+
+
+def _state_path() -> Path:
+    return Path(get_git_dir()) / "gx" / "sync_state.json"
+
+
+def _save_state(state: SyncState) -> None:
+    path = _state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = asdict(state)
+    data.pop("failed")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _load_state() -> SyncState | None:
+    path = _state_path()
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        state = SyncState(
+            chain=list(data["chain"]),
+            parents=list(data["parents"]),
+            old_heads=dict(data["old_heads"]),
+            fork_points=dict(data.get("fork_points") or {}),
+            leases=dict(data.get("leases") or {}),
+            original_branch=data.get("original_branch", ""),
+            original_sha=data.get("original_sha", ""),
+            stopped_at=data.get("stopped_at", ""),
+            pushed=list(data.get("pushed") or []),
+        )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise GitError(f"can't read {path}; delete it and run gx sync again") from exc
+    if len(state.chain) < 2 or len(state.parents) != len(state.chain):
+        raise GitError(f"can't read {path}; delete it and run gx sync again")
+    return state
+
+
+def _clear_state() -> None:
+    try:
+        _state_path().unlink()
+    except (OSError, GitError):
+        pass
+
 
 def _rebase(args: list[str]) -> subprocess.CompletedProcess[str]:
     # No timeout: killing a rebase half-way leaves the repo mid-operation.
-    return run_git_process(["rebase", *args])
+    return run_git_process(args)
 
 
-def _sync_with_update_refs(chain: list[str]) -> bool:
-    """Sync a linear chain using --update-refs (Git 2.38+). Returns True on success."""
-    root = chain[0]
-    tip = chain[-1]
+def _sha(branch: str) -> str:
+    return run_git(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], check=False)
 
+
+def _verify_synced(state: SyncState, i: int) -> str | None:
+    """Check chain[i] sits on its parent's current tip with only its own commits on top.
+
+    A rebase that skipped the branch or dragged in someone else's commits is
+    caught before anything is pushed. Returns a description of the problem,
+    or None.
+    """
+    branch, parent = state.chain[i], state.parents[i]
+    parent_tip, tip = _sha(parent), _sha(branch)
+    if not parent_tip or not tip:
+        return f"{branch} or {parent} no longer exists"
+    if not is_ancestor(parent_tip, tip):
+        return f"{branch} does not contain the current {parent}"
+    own = count_commits(state.fork_points.get(branch, ""), state.old_heads[branch])
+    got = count_commits(parent_tip, tip)
+    if own < 0 or got > own:
+        return f"{branch} has {got} commits on top of {parent}, but only {own} of its own"
+    return None
+
+
+def _report_unexpected(state: SyncState, problem: str) -> None:
+    print_error(f"Sync stopped: {problem}. Nothing more was pushed.")
+    console.print("  The branches were at these commits before the sync; to put one back:")
+    for branch in state.chain[1:]:
+        console.print(f"    git branch -f {branch} {state.old_heads[branch]}", markup=False, highlight=False)
+    console.print("  (use git reset --keep <commit> for the branch you are on)")
+    _clear_state()
+    state.failed = True
+
+
+def _update_refs_blocker(config: dict, state: SyncState, heads: dict[str, str]) -> str:
+    """Why a single `git rebase --update-refs` can't sync this chain correctly, or "".
+
+    It only updates the branches it finds inside the rebased range, so every
+    branch must still contain its parent's tip, and no other branch may
+    point into that range (it would be moved along).
+    """
+    chain = state.chain
+    if not supports_update_refs():
+        return "Git < 2.38"
+    if not _is_linear_chain(config, chain):
+        return "the stack has siblings"
+    for i in range(2, len(chain)):
+        if state.fork_points[chain[i]] != heads[chain[i - 1]]:
+            return f"{chain[i]} is not based on the current {chain[i - 1]}"
+    fork = state.fork_points[chain[1]]
+    if not fork:
+        return "no common history"
+    tip = heads[chain[-1]]
+    in_range = set(run_git(["rev-list", f"{fork}..{tip}"], check=False).split())
+    moving = set(chain[1:])
+    for name in sorted(heads):
+        if name not in moving and heads[name] in in_range:
+            return f"branch {name} points into the stack and would be moved too"
+    return ""
+
+
+def _sync_with_update_refs(state: SyncState) -> bool:
+    """Sync a linear chain with one `git rebase --update-refs`. Returns True on success."""
+    chain = state.chain
+    root, tip = chain[0], chain[-1]
     console.print(f"  Rebasing stack onto {root} (using --update-refs)...")
-
-    try:
-        checkout_branch(tip)
-    except GitError as e:
-        print_error(f"Failed to checkout {tip}: {e}")
-        return False
-
-    result = _rebase(["--update-refs", root])
+    state.stopped_at = chain[1]
+    result = _rebase(["rebase", "--update-refs", "--onto", _sha(root), state.fork_points[chain[1]], tip])
     if result.returncode != 0:
-        _handle_rebase_failure(result.stderr, chain)
+        _handle_rebase_failure(result.stdout + result.stderr, RESUME)
         return False
-
-    for branch in chain[1:]:
-        print_success(f"Rebased {branch}")
-
+    state.stopped_at = ""
+    for i in range(1, len(chain)):
+        problem = _verify_synced(state, i)
+        if problem:
+            _report_unexpected(state, problem)
+            return False
+        print_success(f"Rebased {chain[i]}")
     return True
 
 
-def _sync_with_onto(chain: list[str], parents: list[str], pre_rebase_sha: dict[str, str]) -> bool:
-    """Rebase each branch onto its own parent (parents[i] for chain[i]). Returns True on success.
-
-    pre_rebase_sha holds every branch's SHA from before any rebasing began.
-    """
-    console.print("  Rebasing stack (using --onto fallback)...")
-
-    for i in range(1, len(chain)):
-        parent = parents[i]
-        branch = chain[i]
-
-        if parent == chain[0]:
-            result = _rebase([parent, branch])
-        else:
-            # Use --onto with the parent's pre-rebase SHA as the old base
-            try:
-                new_parent_sha = run_git(["rev-parse", parent])
-            except GitError as e:
-                print_error(f"Failed to get SHA for {parent}: {e}")
+def _sync_with_onto(state: SyncState) -> bool:
+    """Rebase each branch not yet on its parent's tip, moving only the commits after its fork point."""
+    console.print("  Rebasing stack (using --onto)...")
+    for i in range(1, len(state.chain)):
+        branch = state.chain[i]
+        if _verify_synced(state, i) is not None:
+            state.stopped_at = branch
+            result = _rebase(rebase_args("--onto", _sha(state.parents[i]), state.fork_points[branch], branch))
+            if result.returncode != 0:
+                _handle_rebase_failure(result.stdout + result.stderr, RESUME)
                 return False
-            result = _rebase(["--onto", new_parent_sha, pre_rebase_sha[parent], branch])
-
-        if result.returncode != 0:
-            _handle_rebase_failure(result.stderr, chain[i:])
-            return False
-
+            state.stopped_at = ""
+            problem = _verify_synced(state, i)
+            if problem:
+                _report_unexpected(state, problem)
+                return False
         print_success(f"Rebased {branch}")
-
     return True
 
 
@@ -134,50 +262,38 @@ def _is_linear_chain(config: dict, chain: list[str]) -> bool:
 
 
 def _rebase_in_progress() -> bool:
-    try:
-        git_dir = get_git_dir()
-    except GitError:
-        return False
-    return os.path.isdir(os.path.join(git_dir, "rebase-merge")) or os.path.isdir(os.path.join(git_dir, "rebase-apply"))
+    return rebase_in_progress()
 
 
-def _handle_rebase_failure(stderr: str, remaining: list[str]) -> None:
-    """Show conflict info and resolution steps.
+def _handle_rebase_failure(output: str, next_step: str) -> None:
+    """Show conflict info and resolution steps, ending with next_step.
 
     When git refused to start the rebase at all (a locked index, a failing
     pre-rebase hook, an unknown upstream) there is nothing to continue, so
     git's output is shown instead of conflict instructions.
     """
-    if not _rebase_in_progress():
-        print_error("Rebase failed before it started. Nothing was changed.")
-        if stderr.strip():
+    if not rebase_in_progress():
+        print_error("Rebase failed before it started.")
+        if output.strip():
             console.print()
-            for line in stderr.strip().splitlines():
+            for line in output.strip().splitlines():
                 console.print(f"  {line}", markup=False, highlight=False)
         return
     print_error("Rebase conflict encountered")
     console.print()
 
-    # Try to find conflicting files
-    try:
-        conflicts = run_git(["diff", "--name-only", "--diff-filter=U"], check=False)
-        if conflicts:
-            console.print("  Conflicting files:")
-            for f in conflicts.splitlines():
-                console.print(f"    {f}")
-            console.print()
-    except GitError:
-        pass
+    conflicts = run_git(["diff", "--name-only", "--diff-filter=U"], check=False)
+    if conflicts:
+        console.print("  Conflicting files:")
+        for f in conflicts.splitlines():
+            console.print(f"    {f}", markup=False, highlight=False)
+        console.print()
 
     console.print("  To resolve:")
     console.print("    1. Fix the conflicts in the listed files")
-    console.print("    2. Run: git add . && git rebase --continue")
-    if len(remaining) > 1:
-        rest = " ".join(remaining)
-        console.print(f"    3. Run: gx sync {rest}")
-        console.print("       (to continue syncing the rest of the stack)")
-        console.print()
-        console.print("  Sync stopped. Downstream branches were not updated.")
+    console.print("    2. Run: git add <files> && git rebase --continue", markup=False)
+    console.print(f"    3. Run: {next_step}", markup=False, highlight=False)
+    console.print("  To give up instead: git rebase --abort")
 
 
 def _root_is_fresh(root: str, fetch: bool) -> bool:
@@ -204,20 +320,147 @@ def _root_is_fresh(root: str, fetch: bool) -> bool:
     return False
 
 
-def _push_branches(branches: list[str], leases: dict[str, str]) -> bool:
-    """Push all branches in one git push, never overwriting commits the stack hasn't seen."""
+def _push_branches(state: SyncState, branches: list[str]) -> bool:
+    """Push branches in one git push, never overwriting commits the stack hasn't seen."""
+    if not branches:
+        return True
     console.print()
     console.print("  Pushing updated branches...")
     pushed = True
-    results = force_push_branches(branches, expect=leases)
+    results = force_push_branches(branches, expect=state.leases)
     for branch in branches:
         error = results.get(branch)
         if error is None:
             print_success(f"Pushed {branch}")
+            state.pushed.append(branch)
         else:
             pushed = False
             print_warning(f"Failed to push {branch}: {error}")
     return pushed
+
+
+def _record_parent_heads(config: dict, state: SyncState, branches: list[str]) -> None:
+    heads = get_local_branch_heads()
+    for branch in branches:
+        parent = state.parents[state.chain.index(branch)]
+        if parent not in heads:
+            raise GitError(f"branch {parent} disappeared during sync")
+        if branch in config["branches"]:
+            config["branches"][branch]["parent_head"] = heads[parent]
+    save_stack_config(config)
+
+
+def _restore_original(state: SyncState) -> None:
+    if state.original_branch:
+        try:
+            checkout_branch(state.original_branch)
+        except GitError as exc:
+            print_error(f"Failed to restore {state.original_branch}: {exc}")
+            raise typer.Exit(1) from exc
+    elif state.original_sha:
+        try:
+            run_git(["checkout", "--quiet", "--detach", state.original_sha])
+        except GitError as exc:
+            print_error(f"Failed to restore the detached HEAD at {state.original_sha[:7]}: {exc}")
+            raise typer.Exit(1) from exc
+
+
+def _sync_stopped(config: dict, state: SyncState) -> None:
+    """Save a sync that hit a conflict, record and push the finished branches, and stop."""
+    if state.failed:
+        raise typer.Exit(1)
+    in_progress = rebase_in_progress()
+    # A branch counts as finished when it sits on its parent and that parent
+    # is the root or finished too, so nothing is pushed on top of a stale parent.
+    finished = {state.chain[0]}
+    for i in range(1, len(state.chain)):
+        branch = state.chain[i]
+        if branch != state.stopped_at and state.parents[i] in finished and _verify_synced(state, i) is None:
+            finished.add(branch)
+    done = [b for b in state.chain[1:] if b in finished]
+    if not in_progress and not done:
+        _clear_state()
+        console.print()
+        console.print("  Nothing was changed.")
+        raise typer.Exit(1)
+    if done:
+        try:
+            _record_parent_heads(config, state, done)
+        except (GitError, OSError) as exc:
+            print_warning(f"Could not update the stack config: {exc}")
+        _push_branches(state, done)
+    try:
+        _save_state(state)
+    except (GitError, OSError) as exc:
+        print_warning(f"Could not save the sync state ({exc}). Afterwards, run gx sync again.")
+    console.print()
+    if in_progress:
+        console.print(f"  Sync stopped at {state.stopped_at}. Branches after it were not updated or pushed.")
+    else:
+        console.print(f"  Sync stopped at {state.stopped_at}. Fix the problem above, then run: {RESUME}")
+    raise typer.Exit(1)
+
+
+def _finish_sync(config: dict, state: SyncState) -> None:
+    """Check every branch, record the new parent heads, push, and go back to where the sync started."""
+    for i in range(1, len(state.chain)):
+        problem = _verify_synced(state, i)
+        if problem:
+            _report_unexpected(state, problem)
+            raise typer.Exit(1)
+    _clear_state()
+    branches = state.chain[1:]
+    ok = True
+    try:
+        _record_parent_heads(config, state, branches)
+        ok = _push_branches(state, [b for b in branches if b not in state.pushed])
+    except (GitError, OSError) as exc:
+        print_error(str(exc))
+        ok = False
+    _restore_original(state)
+    if not ok:
+        raise typer.Exit(1)
+    console.print()
+    print_success(f"Stack sync complete. {len(branches)} branches updated.")
+
+
+def _continue_sync() -> None:
+    """Resume a sync that stopped on a conflict, once that rebase is finished (or aborted)."""
+    try:
+        state = _load_state()
+    except GitError as exc:
+        print_error(str(exc))
+        raise typer.Exit(1)
+    if state is None:
+        print_error("There is no stopped gx sync to continue.")
+        raise typer.Exit(1)
+    if rebase_in_progress():
+        print_error("A rebase is still in progress.")
+        console.print("  Fix the conflicts, then run: git add <files> && git rebase --continue", markup=False)
+        console.print("  Or give up on this branch for now: git rebase --abort")
+        console.print("  Then run gx sync --continue again.")
+        raise typer.Exit(1)
+    if not is_clean_working_tree():
+        print_error("You have uncommitted changes. Stash or commit them before continuing the sync.")
+        raise typer.Exit(1)
+    config = load_stack_config()
+    heads = get_local_branch_heads()
+    for i, branch in enumerate(state.chain):
+        if branch not in heads:
+            print_error(f"Branch {branch} no longer exists. Run gx sync again.")
+            raise typer.Exit(1)
+        # A branch that is neither finished nor where the sync left it was
+        # changed since; the saved plan no longer describes it.
+        if (i > 0 and branch != state.stopped_at and heads[branch] != state.old_heads[branch]
+                and _verify_synced(state, i) is not None):
+            print_error(f"{branch} changed since the sync stopped. Run gx sync again.")
+            raise typer.Exit(1)
+    console.print()
+    console.print(f"[bold]Continuing sync:[/bold] {' -> '.join(state.chain)}")
+    console.print()
+    if not _sync_with_onto(state):
+        _sync_stopped(config, state)
+    _finish_sync(config, state)
 
 
 def sync(
@@ -229,6 +472,7 @@ def sync(
     no_fetch: bool = typer.Option(
         False, "--no-fetch", help="Don't fetch the root branch's remote before checking it is up to date."
     ),
+    resume: bool = typer.Option(False, "--continue", help="Resume a sync that stopped on a rebase conflict."),
 ) -> None:
     """Rebase and push a chain of stacked branches in sequence."""
     try:
@@ -237,10 +481,17 @@ def sync(
         print_error(str(e))
         raise typer.Exit(1)
 
+    if resume:
+        _continue_sync()
+        return
+
     try:
         original_branch = get_current_branch()
     except GitError:
         original_branch = ""
+    original_sha = run_git(["rev-parse", "--verify", "-q", "HEAD"], check=False)
+
+    config = load_stack_config()
 
     # Determine the chain
     if stack_flag:
@@ -251,10 +502,18 @@ def sync(
     elif branches:
         chain = topo_sort(list(branches))
     else:
-        # Interactive: show the stack and let user confirm
         chain = _auto_detect_chain()
         if not chain:
             print_error("No branches specified. Use --stack or provide branch names.")
+            raise typer.Exit(1)
+
+    for branch in chain:
+        cycle = cycle_from(config, branch)
+        if cycle:
+            print_error(
+                f"stack.json has a cycle: {' -> '.join(cycle)}. "
+                "Fix the parents in .git/gx/stack.json, then run gx sync again."
+            )
             raise typer.Exit(1)
 
     if len(chain) < 2:
@@ -263,7 +522,6 @@ def sync(
 
     root = chain[0]
     sync_branches = chain[1:]
-    config = load_stack_config()
     parents = _chain_parents(config, chain)
 
     heads = get_local_branch_heads()
@@ -278,10 +536,30 @@ def sync(
     console.print(f"[bold]Syncing stack:[/bold] {' -> '.join(chain)}")
     console.print()
 
-    use_update_refs = supports_update_refs()
+    state = SyncState(
+        chain=chain,
+        parents=parents,
+        old_heads={b: heads[b] for b in chain},
+        original_branch=original_branch,
+        original_sha=original_sha,
+    )
+    problems: list[str] = []
+    for i, branch in enumerate(sync_branches, 1):
+        fork, _ = fork_point(heads[branch], heads[parents[i]], get_parent_head_config(config, branch) or "")
+        if not fork:
+            problems.append(f"{branch} and {parents[i]} have no common history")
+        state.fork_points[branch] = fork
+    locked = worktree_branches()
+    for branch in sync_branches:
+        if branch in locked:
+            problems.append(
+                f"{branch} is checked out in another worktree ({locked[branch]}); "
+                "switch that worktree to another branch first"
+            )
+    blocker = _update_refs_blocker(config, state, heads)
 
     if dry_run:
-        strategy = "--update-refs" if use_update_refs else "--onto (fallback)"
+        strategy = "--update-refs" if not blocker else f"--onto (fallback): {blocker}"
         major, minor, _ = get_git_version()
         actions = [
             f"Would sync stack: {' -> '.join(chain)}",
@@ -290,75 +568,51 @@ def sync(
         ]
         for i, branch in enumerate(sync_branches, 1):
             actions.append(f"Rebase {branch} onto {parents[i]}")
-        actions.append(
-            f"Push {', '.join(sync_branches)} with {' '.join(force_push_args())}"
-        )
+        actions.append(f"Push {', '.join(sync_branches)} with {' '.join(force_push_args())}")
         # Dry run never touches the network: compare against the last-known remote ref.
         status = check_upstream(root, fetch=False)
         if status["behind"]:
             behind = int(status["behind"])
+            problems.append(f"{root} is {behind} commit{'s' if behind != 1 else ''} behind {status['ref']}")
+        if problems:
             actions.append("")
-            actions.append(
-                f"Would abort: {root} is {behind} commit{'s' if behind != 1 else ''} behind {status['ref']}"
-            )
+            actions += [f"Would abort: {p}" for p in problems]
         print_dry_run(actions)
         return
 
-    # Check for uncommitted changes
+    if rebase_in_progress():
+        print_error(
+            "A rebase is in progress. Finish it with git rebase --continue "
+            "(then gx sync --continue to resume a stopped sync) or git rebase --abort."
+        )
+        raise typer.Exit(1)
     if not is_clean_working_tree():
         print_warning("You have uncommitted changes. Stash or commit them before syncing.")
         raise typer.Exit(1)
-
+    if problems:
+        for problem in problems:
+            print_error(f"Can't sync: {problem}.")
+        raise typer.Exit(1)
     # Make sure we are not about to rebase onto a stale root (issue #4)
     if not _root_is_fresh(root, fetch=not no_fetch):
         raise typer.Exit(1)
-    # Before rewriting anything, note which remote tips each branch already contains.
-    leases = integrated_remote_tips(heads, sync_branches)
-
-    # Confirm for long chains
     if len(sync_branches) >= SYNC_CONFIRM_THRESHOLD:
         if not confirm_action(f"Sync {len(sync_branches)} branches?"):
             print_info("Cancelled.")
             raise typer.Exit(0)
 
-    # --update-refs only handles a linear chain; siblings each need their own rebase.
-    if use_update_refs and not _is_linear_chain(config, chain):
-        print_info("Stack has siblings. Falling back to --onto iteration.")
-        use_update_refs = False
-    elif not use_update_refs:
-        print_info("Git < 2.38 detected. Using --onto fallback.")
+    # Before rewriting anything, note which remote tips each branch already contains.
+    state.leases = integrated_remote_tips(heads, sync_branches)
+    _clear_state()
 
-    # Execute sync
-    if use_update_refs:
-        success = _sync_with_update_refs(chain)
+    if not blocker:
+        success = _sync_with_update_refs(state)
     else:
-        success = _sync_with_onto(chain, parents, heads)
-
+        print_info(f"Rebasing branch by branch (--onto): {blocker}.")
+        success = _sync_with_onto(state)
     if not success:
-        raise typer.Exit(1)
-
-    try:
-        # Update parent_head for each synced branch (one load, one save)
-        config = load_stack_config()
-        heads = get_local_branch_heads()
-        for i, branch in enumerate(sync_branches, 1):
-            if branch in config["branches"]:
-                config["branches"][branch]["parent_head"] = heads[parents[i]]
-        save_stack_config(config)
-        if not _push_branches(sync_branches, leases):
-            raise typer.Exit(1)
-    except (GitError, OSError) as exc:
-        print_error(str(exc))
-        raise typer.Exit(1) from exc
-    finally:
-        if original_branch:
-            try:
-                checkout_branch(original_branch)
-            except GitError as exc:
-                print_error(f"Failed to restore {original_branch}: {exc}")
-                raise typer.Exit(1) from exc
-    console.print()
-    print_success(f"Stack sync complete. {len(sync_branches)} branches updated.")
+        _sync_stopped(config, state)
+    _finish_sync(config, state)
 
 
 def _auto_detect_chain() -> list[str]:

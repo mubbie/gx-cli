@@ -141,6 +141,7 @@ class Repo:
                 k: {"parent": v.get("parent"), "parent_head": v.get("parent_head")}
                 for k, v in data.get("branches", {}).items()
             }
+        snap["sync_state"] = (gitdir / "gx" / "sync_state.json").exists()
         hist = gitdir / "gx" / "undo_history.json"
         if hist.exists():
             entries = json.loads(hist.read_text()).get("entries", [])
@@ -820,6 +821,22 @@ def _squash_merge_parent(r: Repo) -> None:
     r.push("main")
 
 
+def test_sync_after_nuking_a_squash_merged_parent(tmp_path):
+    """nuke re-parents B onto main; sync must drop A's commits, which already landed."""
+    def setup(r: Repo) -> None:
+        _squash_merge_parent(r)
+        r.a_tip = r.git("rev-parse", "A")  # type: ignore[attr-defined]
+
+    go, py = both(tmp_path, setup, ["nuke", "A", "--yes"], stdin="y\n")
+    assert go.code == 0, go.out
+    assert go.snap["stack"]["B"] == {"parent": "main", "parent_head": go.repo.a_tip}  # type: ignore[attr-defined]
+    go, py = again(go, py, ["sync"], before=lambda r: r.git("checkout", "-q", "B"))
+    assert go.code == 0, go.out
+    for res in (go, py):
+        assert res.repo.subjects("B", "main") == ["b1"]
+        assert res.repo.subjects("main") == ["A (squashed)", "base"]
+
+
 def test_nuking_an_unmerged_parent_keeps_its_commits_in_the_child(tmp_path):
     """Deleting A without merging it must not make the next sync drop A's work from B."""
     def setup(r: Repo) -> None:
@@ -832,6 +849,218 @@ def test_nuking_an_unmerged_parent_keeps_its_commits_in_the_child(tmp_path):
     assert go.code == 0, go.out
     for res in (go, py):
         assert res.repo.subjects("B", "main") == ["b1", "a1"]
+
+
+def test_sync_dry_run_reports_the_strategy_it_will_use(tmp_path):
+    go, py = both(tmp_path, sibling_stack, ["sync", "--dry-run"])
+    for res in (go, py):
+        assert "--onto (fallback): the stack has siblings" in res.out
+        assert "will use --update-refs" not in res.out
+    go, py = both(tmp_path / "linear", linear_stack, ["sync", "--dry-run"])
+    for res in (go, py):
+        assert "will use --update-refs strategy" in res.out
+
+
+def test_sync_after_new_commit_on_parent_keeps_it(tmp_path):
+    """A gained a commit after B was stacked: --update-refs would reset A to the old one."""
+    def setup(r: Repo) -> None:
+        linear_stack(r)
+        r.git("checkout", "-q", "A")
+        r.commit("a2")
+        r.git("checkout", "-q", "B")
+
+    go, _ = both(tmp_path, setup, ["sync"])
+    assert go.code == 0, go.out
+    r = go.repo
+    assert r.subjects("A", "main") == ["a2", "a1"]
+    assert r.subjects("B", "main") == ["b1", "a2", "a1"]
+
+
+def test_sync_after_amending_the_parent(tmp_path):
+    """B must end up on the amended A, without the pre-amend commit."""
+    def setup(r: Repo) -> None:
+        linear_stack(r)
+        r.git("checkout", "-q", "A")
+        r.git("commit", "-q", "--amend", "-m", "a1 (amended)")
+        r.git("checkout", "-q", "B")
+
+    go, _ = both(tmp_path, setup, ["sync"])
+    assert go.code == 0, go.out
+    assert go.repo.subjects("B", "main") == ["b1", "a1 (amended)"]
+
+
+def test_sync_after_retargeting_the_parent(tmp_path):
+    """A moved to another base by hand; B follows it with only its own commit."""
+    def setup(r: Repo) -> None:
+        r.branch("X", "main", "x1")
+        r.branch("A", "main", "a1")
+        r.branch("B", "A", "b1")
+        r.stack({"X": "main", "A": "X", "B": "A"})
+        r.git("checkout", "-q", "A")
+        r.git("rebase", "-q", "X")
+        r.push("X", "A", "B")
+        r.git("checkout", "-q", "B")
+
+    go, _ = both(tmp_path, setup, ["sync"])
+    assert go.code == 0, go.out
+    assert go.repo.subjects("B", "main") == ["b1", "a1", "x1"]
+
+
+def test_sync_refuses_branch_checked_out_in_another_worktree(tmp_path):
+    def setup(r: Repo) -> None:
+        linear_stack(r)
+        r.git("checkout", "-q", "A")
+        r.git("worktree", "add", "-q", str(r.base / "wt"), "B")
+
+    go, py = both(tmp_path, setup, ["sync"])
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert "checked out in another worktree" in res.out
+        assert res.repo.subjects("B", "main~1") == ["b1", "a1"]
+
+
+def test_sync_leaves_other_branches_pointing_into_the_stack_alone(tmp_path):
+    def setup(r: Repo) -> None:
+        linear_stack(r)
+        r.git("branch", "backup", "A")
+
+    go, _ = both(tmp_path, setup, ["sync"])
+    assert go.code == 0, go.out
+    r = go.repo
+    assert r.git("rev-parse", "backup") == r.git("rev-parse", "A@{1}")
+    assert "points into the stack" in go.out
+
+
+def test_sync_ignores_rebase_update_refs_config(tmp_path):
+    def setup(r: Repo) -> None:
+        sibling_stack(r)
+        r.git("branch", "backup", "B")
+        r.git("config", "rebase.updateRefs", "true")
+
+    go, _ = both(tmp_path, setup, ["sync"])
+    assert go.code == 0, go.out
+    assert go.repo.git("rev-parse", "backup") == go.repo.git("rev-parse", "B@{1}")
+
+
+# ---------------------------------------------------------------------------
+# sync conflicts and --continue
+# ---------------------------------------------------------------------------
+
+def _conflicting_sibling_stack(r: Repo) -> None:
+    """main -> A -> {B, C}; B conflicts with a new commit on main."""
+    r.branch("A", "main", "a1")
+    r.branch("B", "A")
+    r.commit("b1", "shared.txt", "from B\n")
+    r.branch("C", "A", "c1")
+    r.stack({"A": "main", "B": "A", "C": "A"})
+    r.push("A", "B", "C")
+    r.git("checkout", "-q", "main")
+    r.commit("m2", "shared.txt", "from main\n")
+    r.push("main")
+    r.git("checkout", "-q", "C")
+
+
+def _resolve(r: Repo) -> None:
+    r.write("shared.txt", "resolved\n")
+    r.git("add", "shared.txt")
+    r.git("-c", "core.editor=true", "rebase", "--continue")
+
+
+def test_sync_continue_after_conflict_keeps_siblings_apart(tmp_path):
+    go, py = both(tmp_path, _conflicting_sibling_stack, ["sync", "main", "A", "B", "C"])
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert "gx sync --continue" in res.out
+        assert "gx sync B C" not in res.out
+        r = res.repo
+        assert res.snap["in_progress"] == ["rebase-merge"]
+        # A was finished before the conflict: recorded and pushed.
+        assert r.git("rev-parse", "A") == r.git("rev-parse", "A", cwd=r.origin)
+        assert res.snap["stack"]["B"]["parent_head"] != r.git("rev-parse", "A")
+    go, py = again(go, py, ["sync", "--continue"], before=_resolve)
+    for res in (go, py):
+        assert res.code == 0, res.out
+        r = res.repo
+        assert r.subjects("B", "main") == ["b1", "a1"]
+        assert r.subjects("C", "main") == ["c1", "a1"]
+        for b in ("A", "B", "C"):
+            assert r.git("rev-parse", b) == r.git("rev-parse", b, cwd=r.origin)
+        assert res.snap["head"] == "refs/heads/C"
+        assert res.snap["sync_state"] is False
+
+
+def test_sync_rerun_after_conflict_also_works(tmp_path):
+    go, py = both(tmp_path, _conflicting_sibling_stack, ["sync", "main", "A", "B", "C"])
+    go, py = again(go, py, ["sync", "--no-fetch", "main", "A", "B", "C"],
+                    before=lambda r: (_resolve(r), r.git("checkout", "-q", "C")))
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert res.repo.subjects("C", "main") == ["c1", "a1"]
+        assert res.repo.subjects("B", "main") == ["b1", "a1"]
+
+
+def test_sync_continue_while_rebase_is_unfinished_or_after_abort(tmp_path):
+    go, py = both(tmp_path, _conflicting_sibling_stack, ["sync", "main", "A", "B", "C"])
+    go, py = again(go, py, ["sync", "--continue"])
+    assert go.code == 1 and "still in progress" in go.out
+    go, py = again(go, py, ["sync", "--continue"], before=lambda r: r.git("rebase", "--abort"))
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert res.snap["in_progress"] == ["rebase-merge"]
+
+
+def test_sync_continue_without_a_stopped_sync(tmp_path):
+    go, _ = both(tmp_path, linear_stack, ["sync", "--continue"])
+    assert go.code == 1
+
+
+# ---------------------------------------------------------------------------
+# more sync guards
+# ---------------------------------------------------------------------------
+
+def test_sync_checks_the_tree_before_asking_to_sync_many_branches(tmp_path):
+    def setup(r: Repo) -> None:
+        names = ["A", "B", "C", "D", "E"]
+        parent = "main"
+        for n in names:
+            r.branch(n, parent, n.lower() + "1")
+            parent = n
+        r.stack({n: p for n, p in zip(names, ["main"] + names[:-1])})
+        r.write("dirty.txt", "x\n")
+        r.git("add", "dirty.txt")
+
+    go, py = both(tmp_path, setup, ["sync"], stdin="y\n")
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert "uncommitted changes" in res.out
+        assert "Sync 5 branches?" not in res.out
+
+
+def test_sync_refuses_a_cyclic_stack(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.branch("B", "A", "b1")
+        d = r.work / ".git" / "gx"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "stack.json").write_text(json.dumps({
+            "branches": {"A": {"parent": "B", "parent_head": ""}, "B": {"parent": "A", "parent_head": ""}},
+            "metadata": {"main_branch": "main"},
+        }))
+
+    go, py = both(tmp_path, setup, ["sync", "A", "B"])
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert "cycle" in res.out
+
+
+def test_sync_from_detached_head_returns_there(tmp_path):
+    def setup(r: Repo) -> None:
+        linear_stack(r)
+        r.git("checkout", "-q", "--detach", "main")
+
+    go, _ = both(tmp_path, setup, ["sync", "main", "A", "B"])
+    assert go.code == 0, go.out
+    assert go.snap["head"] == go.repo.git("rev-parse", "main")
 
 
 # ---------------------------------------------------------------------------
