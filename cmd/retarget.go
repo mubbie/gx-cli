@@ -130,10 +130,12 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 
 	// Rebase
 	fmt.Printf("  Rebasing %s onto %s (using --onto)...\n", branch, remoteTarget)
-	_, err = git.RunCombined("rebase", "--onto", remoteTarget, oldParentRef, branch)
+	out, err := git.RunCombined("rebase", "--onto", remoteTarget, oldParentRef, branch)
 	if err != nil {
-		handleRebaseConflict([]string{branch})
-		fmt.Printf("    3. Run: gx retarget %s %s\n", branch, newTarget)
+		handleRebaseConflict([]string{branch}, out)
+		if git.RebaseInProgress() {
+			fmt.Printf("    3. Run: gx retarget %s %s\n", branch, newTarget)
+		}
 		return nil
 	}
 	// Push

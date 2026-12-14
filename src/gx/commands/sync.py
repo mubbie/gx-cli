@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from typing import List, Optional
 
@@ -25,6 +26,7 @@ from gx.utils.git import (
     force_push_args,
     force_push_branches,
     get_current_branch,
+    get_git_dir,
     get_git_version,
     get_local_branch_heads,
     is_clean_working_tree,
@@ -131,8 +133,28 @@ def _is_linear_chain(config: dict, chain: list[str]) -> bool:
     return True
 
 
+def _rebase_in_progress() -> bool:
+    try:
+        git_dir = get_git_dir()
+    except GitError:
+        return False
+    return os.path.isdir(os.path.join(git_dir, "rebase-merge")) or os.path.isdir(os.path.join(git_dir, "rebase-apply"))
+
+
 def _handle_rebase_failure(stderr: str, remaining: list[str]) -> None:
-    """Show conflict info and resolution steps."""
+    """Show conflict info and resolution steps.
+
+    When git refused to start the rebase at all (a locked index, a failing
+    pre-rebase hook, an unknown upstream) there is nothing to continue, so
+    git's output is shown instead of conflict instructions.
+    """
+    if not _rebase_in_progress():
+        print_error("Rebase failed before it started. Nothing was changed.")
+        if stderr.strip():
+            console.print()
+            for line in stderr.strip().splitlines():
+                console.print(f"  {line}", markup=False, highlight=False)
+        return
     print_error("Rebase conflict encountered")
     console.print()
 
@@ -154,8 +176,8 @@ def _handle_rebase_failure(stderr: str, remaining: list[str]) -> None:
         rest = " ".join(remaining)
         console.print(f"    3. Run: gx sync {rest}")
         console.print("       (to continue syncing the rest of the stack)")
-    console.print()
-    console.print("  Sync stopped. Downstream branches were not updated.")
+        console.print()
+        console.print("  Sync stopped. Downstream branches were not updated.")
 
 
 def _root_is_fresh(root: str, fetch: bool) -> bool:

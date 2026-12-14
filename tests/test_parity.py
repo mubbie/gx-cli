@@ -614,3 +614,33 @@ def test_nuke_glob(tmp_path):
 def test_nuke_option_like_name_is_not_passed_to_git(tmp_path):
     go, _ = both(tmp_path, lambda r: None, ["nuke", "--yes", "--", "--all"])
     assert go.code != 0
+
+
+def test_sync_with_locked_index_changes_nothing(tmp_path):
+    """Another git process holds the index: sync stops without touching anything."""
+    def setup(r: Repo) -> None:
+        linear_stack(r)
+        (r.work / ".git" / "index.lock").write_text("")
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch"])
+    assert go.code != 0
+    for res in (go, py):
+        assert "rebase --continue" not in res.out
+        assert res.repo.subjects("B", "main~1") == ["b1", "a1"]
+
+
+def test_sync_when_pre_rebase_hook_refuses(tmp_path):
+    """git refuses to start the rebase; gx must not print conflict-resolution steps."""
+    def setup(r: Repo) -> None:
+        linear_stack(r)
+        hook = r.work / ".git" / "hooks" / "pre-rebase"
+        hook.write_text("#!/bin/sh\necho 'rebasing is blocked here' >&2\nexit 1\n")
+        hook.chmod(0o755)
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch"])
+    assert go.code != 0
+    for res in (go, py):
+        assert "rebase --continue" not in res.out
+        assert "Nothing was changed" in res.out
+        assert "rebasing is blocked here" in res.out
+        assert res.repo.subjects("B", "main~1") == ["b1", "a1"]

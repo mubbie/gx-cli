@@ -8,8 +8,21 @@ import (
 	"github.com/mubbie/gx-cli/internal/ui"
 )
 
-// handleRebaseConflict prints conflict info and resolution steps.
-func handleRebaseConflict(remaining []string) {
+// handleRebaseConflict prints conflict info and resolution steps. When git
+// refused to start the rebase at all (a locked index, a failing pre-rebase
+// hook, an unknown upstream) there is nothing to continue, so it prints
+// git's output instead of conflict instructions.
+func handleRebaseConflict(remaining []string, output string) {
+	if !git.RebaseInProgress() {
+		ui.PrintError("Rebase failed before it started. Nothing was changed.")
+		if output != "" {
+			fmt.Println()
+			for _, line := range strings.Split(output, "\n") {
+				fmt.Printf("  %s\n", line)
+			}
+		}
+		return
+	}
 	ui.PrintError("Rebase conflict encountered")
 	fmt.Println()
 	conflicts := git.RunUnchecked("diff", "--name-only", "--diff-filter=U")

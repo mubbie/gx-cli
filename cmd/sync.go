@@ -209,9 +209,9 @@ func syncUpdateRefs(chain []string, root string) bool {
 		return false
 	}
 
-	_, err := git.RunCombined("rebase", "--update-refs", root)
+	out, err := git.RunCombined("rebase", "--update-refs", root)
 	if err != nil {
-		handleRebaseConflict(chain)
+		handleRebaseConflict(chain, out)
 		return false
 	}
 
@@ -230,16 +230,17 @@ func syncOnto(chain, parents []string, preRebaseSHA map[string]string) bool {
 		parent := parents[i]
 		branch := chain[i]
 
+		var out string
 		var err error
 		if parent == chain[0] {
-			_, err = git.RunCombined("rebase", parent, branch)
+			out, err = git.RunCombined("rebase", parent, branch)
 		} else {
 			newParentSHA, _ := git.Run("rev-parse", parent)
-			_, err = git.RunCombined("rebase", "--onto", newParentSHA, preRebaseSHA[parent], branch)
+			out, err = git.RunCombined("rebase", "--onto", newParentSHA, preRebaseSHA[parent], branch)
 		}
 
 		if err != nil {
-			handleRebaseConflict(chain[i:])
+			handleRebaseConflict(chain[i:], out)
 			return false
 		}
 		ui.PrintSuccess(fmt.Sprintf("Rebased %s", branch))

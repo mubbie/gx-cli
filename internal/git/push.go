@@ -2,6 +2,7 @@ package git
 
 import (
 	"errors"
+	"path/filepath"
 	"strings"
 )
 
@@ -92,4 +93,13 @@ func LocalBranchHeads() map[string]string {
 		}
 	}
 	return heads
+}
+
+// RebaseInProgress reports whether a rebase is stopped in this worktree.
+func RebaseInProgress() bool {
+	dir, err := GitDir()
+	if err != nil {
+		return false
+	}
+	return DirExists(filepath.Join(dir, RebaseMergePath)) || DirExists(filepath.Join(dir, RebaseApplyPath))
 }

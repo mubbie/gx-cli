@@ -8,6 +8,7 @@ from typing import Optional
 
 import typer
 
+from gx.commands.sync import _handle_rebase_failure, _rebase_in_progress
 from gx.utils.display import (
     confirm_action,
     console,
@@ -144,21 +145,9 @@ def retarget(
         errors="replace",
     )
     if result.returncode != 0:
-        print_error("Rebase conflict encountered")
-        console.print()
-        try:
-            conflicts = run_git(["diff", "--name-only", "--diff-filter=U"], check=False)
-            if conflicts:
-                console.print("  Conflicting files:")
-                for f in conflicts.splitlines():
-                    console.print(f"    {f}")
-                console.print()
-        except GitError:
-            pass
-        console.print("  To resolve:")
-        console.print("    1. Fix the conflicts")
-        console.print("    2. Run: git add . && git rebase --continue")
-        console.print(f"    3. Run: gx retarget {branch} {new_target}")
+        _handle_rebase_failure(result.stdout + result.stderr, [branch])
+        if _rebase_in_progress():
+            console.print(f"    3. Run: gx retarget {branch} {new_target}")
         raise typer.Exit(1)
 
     # Push
