@@ -37,3 +37,29 @@ def test_head_branch_falls_back_to_common_names(git_repo):
 def test_check_upstream_without_remote(git_repo):
     status = gitmod.check_upstream("main", fetch=True, cwd=str(git_repo))
     assert status == {"ref": "", "behind": 0, "fetch_error": ""}
+
+
+def test_run_git_fails_fast_when_a_remote_wants_a_password(git_repo, unauthorized_remote, no_credentials):
+    import time
+
+    import pytest
+
+    start = time.monotonic()
+    with pytest.raises(gitmod.GitError) as exc:
+        gitmod.run_git(["ls-remote", unauthorized_remote], cwd=str(git_repo))
+    assert time.monotonic() - start < 20
+    assert "terminal prompts disabled" in str(exc.value)
+    assert gitmod.AUTH_HINT in str(exc.value)
+
+
+def test_force_push_explains_missing_credentials(git_repo, unauthorized_remote, no_credentials):
+    _git(["remote", "add", "origin", unauthorized_remote], git_repo)
+    result = gitmod.force_push_branches(["main"], cwd=str(git_repo))
+    assert result["main"] is not None and gitmod.AUTH_HINT in result["main"]
+
+
+def test_git_never_waits_for_an_editor(git_repo, monkeypatch):
+    for var in ("GIT_EDITOR", "VISUAL", "EDITOR"):
+        monkeypatch.setenv(var, "sh -c 'sleep 60'")
+    result = gitmod.run_git_process(["commit", "--amend"], cwd=str(git_repo), timeout=20)
+    assert result.returncode == 0, result.stderr

@@ -34,15 +34,43 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("git %s failed: %v", strings.Join(e.Args, " "), e.Err)
 }
 
+// nonInteractiveEnv is added to the environment of every git command gx
+// runs. gx captures git's output and never hands it the terminal, so a
+// credential prompt or an editor would wait forever for input nobody can
+// type: with these set, git fails at once and says why instead.
+var nonInteractiveEnv = []string{
+	"GIT_TERMINAL_PROMPT=0",
+	"GIT_EDITOR=true",
+	"GIT_SEQUENCE_EDITOR=:",
+}
+
+// authHint is appended to git's error when it needed a password it was not
+// allowed to prompt for.
+const authHint = "gx runs git without a terminal, so git can't ask for a username or password. " +
+	"Set up a credential helper or an SSH key for this remote, or run the git command yourself once to sign in."
+
+func command(args ...string) *exec.Cmd {
+	cmd := exec.Command("git", args...)
+	cmd.Env = append(os.Environ(), nonInteractiveEnv...)
+	return cmd
+}
+
+func newError(args []string, stderr string, err error) *Error {
+	if strings.Contains(stderr, "terminal prompts disabled") {
+		stderr += "\n" + authHint
+	}
+	return &Error{Args: args, Stderr: stderr, Err: err}
+}
+
 // Run executes a git command and returns trimmed stdout.
 func Run(args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+	cmd := command(args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		return "", &Error{Args: args, Stderr: strings.TrimSpace(stderr.String()), Err: err}
+		return "", newError(args, strings.TrimSpace(stderr.String()), err)
 	}
 	return strings.TrimSpace(stdout.String()), nil
 }
@@ -50,11 +78,12 @@ func Run(args ...string) (string, error) {
 // RunCombined executes a git command and returns combined stdout+stderr.
 // Used for rebase operations that need to capture conflict output.
 func RunCombined(args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+	cmd := command(args...)
 	out, err := cmd.CombinedOutput()
 	output := strings.TrimSpace(string(out))
 	if err != nil {
-		return output, &Error{Args: args, Stderr: output, Err: err}
+		e := newError(args, output, err)
+		return e.Stderr, e
 	}
 	return output, nil
 }

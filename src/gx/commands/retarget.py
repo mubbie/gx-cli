@@ -25,9 +25,11 @@ from gx.utils.git import (
     force_push_branches,
     get_current_branch,
     get_local_branch_heads,
+    git_succeeds,
     integrated_remote_tips,
     is_clean_working_tree,
     run_git,
+    run_git_process,
 )
 from gx.utils.stack import (
     get_descendants,
@@ -140,13 +142,7 @@ def retarget(
     # Rebase with --onto
     console.print(f"  Rebasing {branch} onto {remote_target} (using --onto)...")
     # No timeout: killing a rebase half-way leaves the repo mid-operation.
-    result = subprocess.run(
-        ["git", "rebase", "--onto", remote_target, old_parent_ref, branch],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    result = run_git_process(["rebase", "--onto", remote_target, old_parent_ref, branch])
     if result.returncode != 0:
         _handle_rebase_failure(result.stdout + result.stderr, [branch])
         if _rebase_in_progress():
@@ -197,8 +193,5 @@ def _retarget_base(target: str) -> str:
     """
     if not branch_exists(target, remote=True):
         return target
-    is_behind = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", f"refs/heads/{target}", f"refs/remotes/origin/{target}"],
-        capture_output=True,
-    ).returncode == 0
+    is_behind = git_succeeds(["merge-base", "--is-ancestor", f"refs/heads/{target}", f"refs/remotes/origin/{target}"])
     return f"origin/{target}" if is_behind else target

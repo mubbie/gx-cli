@@ -22,27 +22,70 @@ _NO_TIMEOUT = frozenset({
 _QUERY_TIMEOUT = 30
 
 
+# gx captures git's output and never hands it the terminal, so a credential
+# prompt or an editor would wait forever for input nobody can type. With these
+# set (and stdin closed) git fails at once and says why instead.
+_NON_INTERACTIVE_ENV = {
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_EDITOR": "true",
+    "GIT_SEQUENCE_EDITOR": ":",
+}
+
+AUTH_HINT = (
+    "gx runs git without a terminal, so git can't ask for a username or password. "
+    "Set up a credential helper or an SSH key for this remote, or run the git command yourself once to sign in."
+)
+
+
+def git_env() -> dict[str, str]:
+    """The environment for a non-interactive git command."""
+    env = dict(os.environ)
+    env.update(_NON_INTERACTIVE_ENV)
+    return env
+
+
+def with_auth_hint(message: str) -> str:
+    """Explain a failure caused by git needing a password it may not prompt for."""
+    if "terminal prompts disabled" in message:
+        return f"{message}\n{AUTH_HINT}"
+    return message
+
+
+def run_git_process(
+    args: list[str], cwd: str | None = None, timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run git non-interactively and return the completed process (text output)."""
+    return subprocess.run(
+        ["git"] + args,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        cwd=cwd,
+        timeout=timeout,
+        encoding="utf-8",
+        errors="replace",
+        env=git_env(),
+    )
+
+
 def run_git(args: list[str], cwd: str | None = None, check: bool = True) -> str:
     """Run a git command and return stdout. Raises GitError on failure if check=True."""
     timeout = None if args and args[0] in _NO_TIMEOUT else _QUERY_TIMEOUT
     try:
-        result = subprocess.run(
-            ["git"] + args,
-            capture_output=True,
-            text=True,
-            cwd=cwd,
-            timeout=timeout,
-            encoding="utf-8",
-            errors="replace",
-        )
+        result = run_git_process(args, cwd=cwd, timeout=timeout)
         if check and result.returncode != 0:
             stderr = result.stderr.strip()
-            raise GitError(stderr or f"git {' '.join(args)} failed with code {result.returncode}")
+            raise GitError(with_auth_hint(stderr) or f"git {' '.join(args)} failed with code {result.returncode}")
         return result.stdout.strip()
     except FileNotFoundError:
         raise GitError("git is not installed or not in PATH")
     except subprocess.TimeoutExpired:
         raise GitError(f"git {' '.join(args)} timed out after {_QUERY_TIMEOUT} seconds")
+
+
+def git_succeeds(args: list[str], cwd: str | None = None) -> bool:
+    """True if the git command exits 0 (for checks like merge-base --is-ancestor)."""
+    return run_git_process(args, cwd=cwd, timeout=_QUERY_TIMEOUT).returncode == 0
 
 
 def ensure_git_repo(cwd: str | None = None) -> None:
@@ -240,10 +283,7 @@ def integrated_remote_tips(
         if r == local:
             tips[b] = r
         else:
-            result = subprocess.run(
-                ["git", "merge-base", "--is-ancestor", r, local], capture_output=True, cwd=cwd,
-            )
-            if result.returncode == 0:
+            if git_succeeds(["merge-base", "--is-ancestor", r, local], cwd=cwd):
                 tips[b] = r
     return tips
 
@@ -292,12 +332,10 @@ def force_push_branches(
         args.append(f"--force-with-lease=refs/heads/{b}:{sha}" if sha else f"--force-with-lease=refs/heads/{b}")
     args.append(remote)
     args += [f"refs/heads/{b}:refs/heads/{b}" for b in branches]
-    result = subprocess.run(
-        ["git"] + args, capture_output=True, text=True, cwd=cwd, encoding="utf-8", errors="replace",
-    )
+    result = run_git_process(args, cwd=cwd)
     output = (result.stdout + "\n" + result.stderr).strip()
     seen = parse_push_porcelain(output)
-    failure = result.stderr.strip() or f"git push exited with code {result.returncode}"
+    failure = with_auth_hint(result.stderr.strip()) or f"git push exited with code {result.returncode}"
     out: dict[str, str | None] = {}
     for b in branches:
         ref = f"refs/heads/{b}"

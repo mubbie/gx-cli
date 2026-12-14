@@ -32,6 +32,7 @@ from gx.utils.git import (
     integrated_remote_tips,
     is_clean_working_tree,
     run_git,
+    run_git_process,
     supports_update_refs,
 )
 from gx.utils.stack import (
@@ -45,11 +46,9 @@ from gx.utils.stack import (
 )
 
 
-def _rebase(args: list[str]) -> subprocess.CompletedProcess:
+def _rebase(args: list[str]) -> subprocess.CompletedProcess[str]:
     # No timeout: killing a rebase half-way leaves the repo mid-operation.
-    return subprocess.run(
-        ["git", "rebase", *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-    )
+    return run_git_process(["rebase", *args])
 
 
 def _sync_with_update_refs(chain: list[str]) -> bool:

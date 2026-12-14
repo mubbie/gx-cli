@@ -33,7 +33,12 @@ DATE = "2026-01-01T00:00:00+0000"
 
 
 def _env(home: Path) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # Prompt and editor variables are dropped on purpose: gx itself must keep
+    # git from waiting for input (see test_password_prompt_fails_fast).
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith("GIT_") and k not in ("SSH_ASKPASS", "EDITOR", "VISUAL")
+    }
     gitconfig = home / ".gitconfig"
     if not gitconfig.exists():
         home.mkdir(parents=True, exist_ok=True)
@@ -45,8 +50,6 @@ def _env(home: Path) -> dict[str, str]:
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_DATE": DATE,
         "GIT_COMMITTER_DATE": DATE,
-        "GIT_EDITOR": "true",
-        "GIT_TERMINAL_PROMPT": "0",
         "NO_COLOR": "1",
         "TERM": "dumb",
         "PYTHONPATH": str(SRC_DIR),
@@ -653,3 +656,69 @@ def test_argument_handling(tmp_path, args):
         r.git("checkout", "-q", "main")
 
     both(tmp_path, setup, args)
+
+
+# ---------------------------------------------------------------------------
+# non-interactive git
+# ---------------------------------------------------------------------------
+
+def run_gx_in_terminal(impl: str, repo: Repo, args: list[str], timeout: float = 30) -> tuple[int | None, str]:
+    """Run gx with a pseudo-terminal as its controlling terminal.
+
+    git prompts for a password on /dev/tty, not on stdin, so only a real
+    terminal shows whether gx lets git wait for input. Returns (None, output)
+    if gx was still running after timeout seconds.
+    """
+    import pty
+    import select
+    import signal
+    import time
+
+    cmd = [GO_BIN] if impl == "go" else [sys.executable, "-m", "gx.main"]
+    pid, fd = pty.fork()
+    if pid == 0:  # pragma: no cover - child
+        os.chdir(repo.work)
+        os.execvpe(cmd[0], cmd + args, repo.env)
+    out = b""
+    deadline = time.monotonic() + timeout
+    code: int | None = None
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                os.killpg(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                return None, out.decode("utf-8", "replace")
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                break
+            out += chunk
+        _, status = os.waitpid(pid, 0)
+        code = os.waitstatus_to_exitcode(status)
+    finally:
+        os.close(fd)
+    return code, out.decode("utf-8", "replace")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a pseudo-terminal")
+# The child execs gx straight after forking, so the remote's server thread is harmless.
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
+def test_password_prompt_fails_fast(tmp_path, unauthorized_remote):
+    """A remote that wants a password makes gx fail with a hint instead of hanging."""
+    for impl in ("go", "py"):
+        r = Repo(tmp_path / impl).init()
+        linear_stack(r)
+        r.git("remote", "set-url", "origin", unauthorized_remote)
+        before = r.git("for-each-ref", "--format=%(refname) %(objectname)", cwd=r.origin)
+        code, out = run_gx_in_terminal(impl, r, ["sync"])
+        assert code is not None, f"{impl} gx sync waited for a password:\n{out}"
+        assert code != 0, out
+        assert "terminal prompts disabled" in out, out
+        assert "credential helper" in out, out
+        assert r.git("for-each-ref", "--format=%(refname) %(objectname)", cwd=r.origin) == before
