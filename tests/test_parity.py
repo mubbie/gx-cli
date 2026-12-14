@@ -1985,17 +1985,29 @@ def _resolve_cf(r: Repo) -> None:
     r.git("-c", "core.editor=true", "rebase", "--continue")
 
 
-@pytest.mark.parametrize("at, commit_on", [("A", "A"), ("B", "B"), ("B", "A"), ("C", "C"), ("A", None)])
+@pytest.mark.parametrize("at, commit_on", [("A", "A"), ("B", "B"), ("C", "C"), ("A", None), ("B", None)])
 def test_sync_continue_after_an_update_refs_conflict(tmp_path, at, commit_on):
-    # A --update-refs sync always said it stopped at the first branch, and
-    # finishing the rebase moves every branch: a follow-up commit on any of
-    # them made --continue fail with "B changed since the sync stopped".
+    # A stopped --update-refs rebase moves every branch when it finishes, so
+    # --continue had to guess which commits were the rebase's and which the
+    # user's. Now the conflicting --update-refs rebase is aborted and the
+    # stack is redone branch by branch: the sync stops in the branch whose
+    # commit conflicts, after pushing the branches below it.
     go, py = both(tmp_path, _linear_conflict(at), ["sync"])
+    below = ["A", "B", "C"][:["A", "B", "C"].index(at)]
     for res in (go, py):
+        r = res.repo
         assert res.code == 1, res.out
-        assert "--update-refs" in res.out and f"Sync stopped at {at}." in res.out, res.out
-        assert res.snap["sync_state"]["update_refs"] is True
+        assert "--update-refs" in res.out and "Rebasing branch by branch (--onto)" in " ".join(res.out.split())
+        assert f"Sync stopped at {at}." in res.out, res.out
         assert res.snap["sync_state"]["stopped_at"] == at
+        assert "update_refs" not in res.snap["sync_state"]
+        assert res.snap["in_progress"] == ["rebase-merge"]
+        # Only the branches below the stop are pushed.
+        for b in ("A", "B", "C"):
+            on_main = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", "main", b], cwd=r.origin, env=r.env,
+            ).returncode == 0
+            assert (b in below) == on_main, (b, res.out)
     change = _resolve_then_commit_on(commit_on) if commit_on else _resolve_cf
     go, py = again(go, py, ["sync", "--continue"], before=change)
     for res in (go, py):
@@ -2011,23 +2023,193 @@ def test_sync_continue_after_an_update_refs_conflict(tmp_path, at, commit_on):
         assert res.snap["sync_state"] is None
 
 
-def test_sync_continue_refuses_an_amended_parent_after_update_refs(tmp_path):
-    # Amending A after the rebase would leave B carrying A's old commit.
+@pytest.mark.parametrize("change, refused", [
+    # A was finished and pushed before the sync stopped in B.
+    ("commit-on-A", "A changed since the sync pushed it"),
+    ("amend-A", "A changed since the sync pushed it"),
+    # C is above the stop and hasn't been rebased yet.
+    ("commit-on-C", "C changed since the sync stopped"),
+    ("reset-C", "C changed since the sync stopped"),
+])
+def test_sync_continue_after_an_update_refs_conflict_refuses_other_changes(tmp_path, change, refused):
+    def act(r: Repo) -> None:
+        _resolve_cf(r)
+        branch = change[-1]
+        r.git("checkout", "-q", branch)
+        if change.startswith("commit"):
+            r.commit("follow-up")
+        elif change.startswith("amend"):
+            r.git("commit", "-q", "--amend", "--allow-empty", "-m", "a1 amended")
+        else:
+            r.git("reset", "-q", "--hard", "HEAD~1")
+
+    go, py = both(tmp_path, _linear_conflict("B"), ["sync"])
+    snaps = {}
+    for res in (go, py):
+        act(res.repo)
+        snaps[res.repo.work] = res.repo.snapshot()
+    go, py = again(go, py, ["sync", "--continue"])
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert refused in " ".join(res.out.split()), res.out
+        assert res.snap == snaps[res.repo.work]
+
+
+def test_sync_continue_takes_the_stopped_branch_amended(tmp_path):
+    # The branch the sync stopped in may be amended after the conflict is
+    # resolved: the branches above it are rebased onto the amended commit
+    # without the commit it replaced.
     def amend_a(r: Repo) -> None:
         _resolve_cf(r)
         r.git("checkout", "-q", "A")
         r.git("commit", "-q", "--amend", "--allow-empty", "-m", "a1 amended")
 
     go, py = both(tmp_path, _linear_conflict("A"), ["sync"])
-    snaps = {}
+    go, py = again(go, py, ["sync", "--continue"], before=amend_a)
     for res in (go, py):
-        amend_a(res.repo)
-        snaps[res.repo.work] = res.repo.snapshot()
-    go, py = again(go, py, ["sync", "--continue"])
+        r = res.repo
+        assert res.code == 0, res.out
+        assert r.subjects("C", "main") == ["c1", "b1", "a1 amended"], res.out
+        for b in ("A", "B", "C"):
+            assert r.git("rev-parse", b) == r.git("rev-parse", b, cwd=r.origin)
+
+
+def _amended_parent_with_an_upstream_commit(r: Repo) -> None:
+    """main -> A -> B, where one of B's commits is already on main and A conflicts with main."""
+    r.branch("A", "main")
+    r.write("cf.txt", "from A\n")
+    r.write("a_bad.txt", "typo\n")
+    r.git("add", "cf.txt", "a_bad.txt")
+    r.git("commit", "-q", "-m", "a1 with typo")
+    r.branch("B", "A")
+    r.commit("b0 already", "already.txt", "same\n")
+    r.commit("b real", "b_real.txt", "b\n")
+    r.stack({"A": "main", "B": "A"})
+    r.push("A", "B")
+    r.git("checkout", "-q", "main")
+    r.commit("m already", "already.txt", "same\n")
+    r.commit("m2", "cf.txt", "from main\n")
+    r.push("main")
+    r.git("checkout", "-q", "B")
+
+
+def test_sync_continue_never_brings_back_an_amended_commit(tmp_path):
+    # Review round 6, finding 1: after an --update-refs stop, amending A was
+    # accepted because B (which lost a commit already on main) let the
+    # merge-base slide below A's old tip: A's pre-amend commit was replayed
+    # into B and a_bad.txt was force-pushed back to origin/B.
+    def resolve_and_amend_a(r: Repo) -> None:
+        _resolve_cf(r)
+        r.git("checkout", "-q", "A")
+        r.git("rm", "-q", "a_bad.txt")
+        r.write("a_good.txt", "fixed\n")
+        r.git("add", "a_good.txt")
+        r.git("commit", "-q", "--amend", "-m", "a1 fixed")
+
+    go, py = both(tmp_path, _amended_parent_with_an_upstream_commit, ["sync", "--no-fetch"])
     for res in (go, py):
-        assert res.code == 1, res.out
-        assert "B changed since the sync stopped, and A got new commits too" in " ".join(res.out.split()), res.out
-        assert res.snap == snaps[res.repo.work]
+        assert res.code == 1 and "Sync stopped at A." in res.out, res.out
+    go, py = again(go, py, ["sync", "--continue"], before=resolve_and_amend_a)
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert r.subjects("B", "main") == ["b real", "a1 fixed"], res.out
+        for b in ("A", "B"):
+            assert r.git("rev-parse", b) == r.git("rev-parse", b, cwd=r.origin)
+            assert "a_bad.txt" not in r.git("ls-tree", "--name-only", b, cwd=r.origin)
+            assert "a1 with typo" not in r.subjects(b), b
+
+
+def _three_conflicts(r: Repo) -> None:
+    """main -> A (cf1) -> B (cf2) -> C, all pushed; main changes cf1."""
+    r.branch("A", "main")
+    r.commit("a1", "cf1.txt", "from A\n")
+    r.branch("B", "A")
+    r.commit("b1", "cf2.txt", "from B\n")
+    r.branch("C", "B", "c1")
+    r.stack({"A": "main", "B": "A", "C": "B"})
+    r.push("A", "B", "C")
+    r.git("checkout", "-q", "main")
+    r.commit("m2", "cf1.txt", "from main\n")
+    r.push("main")
+    r.git("checkout", "-q", "C")
+
+
+def _resolve_a_and_commit_on_cf2(r: Repo) -> None:
+    r.write("cf1.txt", "resolved\n")
+    r.git("add", "cf1.txt")
+    r.git("-c", "core.editor=true", "rebase", "--continue")
+    r.git("checkout", "-q", "A")
+    r.commit("a2", "cf2.txt", "from A2\n")
+
+
+@pytest.mark.parametrize("then", ["resolve", "abort"])
+def test_sync_continue_stops_twice(tmp_path, then):
+    # Review round 6, finding 2: after an --update-refs stop and a follow-up
+    # commit, --continue stopped again in B but saved the heads from before
+    # the first rebase. Resolving B then refused the untouched C, and
+    # aborting refused B.
+    go, py = both(tmp_path, _three_conflicts, ["sync", "--no-fetch"])
+    go, py = again(go, py, ["sync", "--continue"], before=_resolve_a_and_commit_on_cf2)
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 1 and "Sync stopped at B." in res.out, res.out
+        assert "Pushed A" in res.out and "Pushed B" not in res.out, res.out
+        assert r.git("rev-parse", "A") == r.git("rev-parse", "A", cwd=r.origin)
+
+    def resolve_b(r: Repo) -> None:
+        r.write("cf2.txt", "resolved B\n")
+        r.git("add", "cf2.txt")
+        r.git("-c", "core.editor=true", "rebase", "--continue")
+
+    if then == "resolve":
+        go, py = again(go, py, ["sync", "--continue"], before=resolve_b)
+        for res in (go, py):
+            r = res.repo
+            assert res.code == 0, res.out
+            assert r.subjects("C", "main") == ["c1", "b1", "a2", "a1"], res.out
+            for b in ("A", "B", "C"):
+                assert r.git("rev-parse", b) == r.git("rev-parse", b, cwd=r.origin)
+    else:
+        go, py = again(go, py, ["sync", "--continue"], before=lambda r: r.git("rebase", "--abort"))
+        for res in (go, py):
+            # B is rebased onto A again and hits the same conflict.
+            assert res.code == 1 and "Sync stopped at B." in res.out, res.out
+            assert "changed since" not in res.out and "does not contain" not in res.out, res.out
+            assert res.snap["in_progress"] == ["rebase-merge"]
+        go, py = again(go, py, ["sync", "--continue"], before=resolve_b)
+        for res in (go, py):
+            assert res.code == 0, res.out
+            assert res.repo.subjects("C", "main") == ["c1", "b1", "a2", "a1"], res.out
+
+
+def test_sync_stopped_pushes_nothing_after_the_stop(tmp_path):
+    # Review round 6, finding 3: with B and D both on A, B conflicting and D
+    # already on A but unpushed, the stop pushed D while saying branches after
+    # B were not pushed.
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.branch("B", "A")
+        r.commit("b1", "cf.txt", "from B\n")
+        r.git("checkout", "-q", "A")
+        r.commit("a2", "cf.txt", "from A\n")
+        r.push("A", "B")
+        r.branch("D", "A", "d1")
+        r.stack({"A": "main", "B": "A", "D": "A"})
+        r.git("checkout", "-q", "main")
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch", "main", "A", "B", "D"])
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 1 and "Sync stopped at B." in res.out, res.out
+        assert "Pushed D" not in res.out, res.out
+        assert r.git("rev-parse", "--verify", "-q", "refs/heads/D", cwd=r.origin, check=False) == "", res.out
+    go, py = again(go, py, ["sync", "--continue"], before=_resolve_cf)
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        for b in ("A", "B", "D"):
+            assert r.git("rev-parse", b) == r.git("rev-parse", b, cwd=r.origin)
 
 
 def test_sync_continue_example_from_the_docs(tmp_path):
@@ -2084,14 +2266,22 @@ def _damage(edit: Callable[[dict], object]) -> Callable[[Repo], None]:
     lambda d: d.update(pushed=["ghost"]),
     lambda d: d.update(leases={"A": None}),
     lambda d: d.update(chain=["main", "A", "A"], parents=["", "main", "A"]),
-    lambda d: d.update(update_refs="yes"),
+    lambda d: d["own_commits"].update(B=None),
+    lambda d: d.pop("own_commits"),
+    lambda d: d.pop("leases"),
+    lambda d: d.update(leases=None),
+    lambda d: d.update(original_branch=None),
+    lambda d: d.update(pushed=[None]),
+    lambda d: d.update(finished=None),
+    lambda d: d.update(stopped_at=None),
     lambda d: d.update(chain="main"),
     lambda d: ["not", "a", "state"],
     lambda d: None if d.clear() else {},
 ], ids=[
     "fork-null", "fork-empty", "fork-option", "short-head", "parent-ghost", "parent-later", "count-string",
     "count-float", "count-negative", "count-bool", "stopped-ghost", "pushed-ghost", "lease-null",
-    "duplicate", "flag-string", "chain-string", "list", "empty",
+    "duplicate", "count-null", "no-counts", "no-leases", "leases-null", "original-null", "pushed-null-item",
+    "finished-null", "stopped-null", "chain-string", "list", "empty",
 ])
 def test_sync_continue_refuses_a_damaged_state(tmp_path, edit):
     # Python crashed (TypeError, KeyError) and Go ran `git rebase ''` on
@@ -2107,6 +2297,64 @@ def test_sync_continue_refuses_a_damaged_state(tmp_path, edit):
         assert "can't read" in out and "delete it and run gx sync again" in out, res.out
         assert "Traceback" not in res.out and "Rebasing" not in res.out, res.out
         assert res.snap == snaps[res.repo.work]
+
+
+def test_sync_continue_that_fails_keeps_the_state(tmp_path):
+    # A well-formed state can still be wrong (here B's commit count is too
+    # low). --continue rebased B, failed its check, put B back and deleted the
+    # state file, though the repo was left exactly as the state described it.
+    def resolve_and_undercount(r: Repo) -> None:
+        _resolve_cf(r)
+        path = r.work / ".git" / "gx" / "sync_state.json"
+        data = json.loads(path.read_text())
+        data["own_commits"]["B"] = 0
+        path.write_text(json.dumps(data))
+
+    go, py = both(tmp_path, _stopped_on_a, ["sync", "--no-fetch"])
+    snaps = {}
+    for res in (go, py):
+        resolve_and_undercount(res.repo)
+        snaps[res.repo.work] = res.repo.snapshot()
+    go, py = again(go, py, ["sync", "--continue"])
+    for res in (go, py):
+        assert res.code == 1, res.out
+        out = " ".join(res.out.split())
+        assert "Nothing more was pushed" in out and "Put B back" in out, res.out
+        assert "The stopped sync is kept" in out, res.out
+        assert res.snap == snaps[res.repo.work]
+
+
+def test_sync_again_after_a_stop_keeps_a_parent_commit_dropped_since(tmp_path):
+    # The sync stopped in B after pushing A; the user finished B's rebase and
+    # then reset A. Planned afresh, B no longer contained the parent_head
+    # recorded before the sync, so everything above A's new tip, including
+    # A's dropped commit, was taken as B's own and pushed.
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a0")
+        r.branch("B", "A")
+        r.commit("b0", "cf.txt", "from B\n")
+        r.stack({"A": "main", "B": "A"})
+        r.push("A", "B")
+        r.git("checkout", "-q", "main")
+        r.commit("m2", "cf.txt", "from main\n")
+        r.push("main")
+        r.git("checkout", "-q", "B")
+
+    def resolve_and_reset_a(r: Repo) -> None:
+        _resolve_cf(r)
+        r.git("checkout", "-q", "A")
+        r.git("reset", "-q", "--hard", "main")
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch", "main", "A", "B"])
+    go, py = again(go, py, ["sync", "--continue"], before=resolve_and_reset_a)
+    for res in (go, py):
+        assert res.code == 1 and "A changed since the sync pushed it" in " ".join(res.out.split()), res.out
+    go, py = again(go, py, ["sync", "--no-fetch", "main", "A", "B"])
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert r.subjects("B", "main") == ["b0"], res.out
+        assert r.git("rev-parse", "B") == r.git("rev-parse", "B", cwd=r.origin)
 
 
 def test_sync_continue_checks_worktrees_like_a_fresh_sync(tmp_path):

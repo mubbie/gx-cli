@@ -53,10 +53,6 @@ type syncState struct {
 	// the commit it left the branch on. For a pushed branch that is the
 	// commit pushed, which is also its lease.
 	Finished map[string]string `json:"finished,omitempty"`
-	// UpdateRefs is set when the stopped rebase is a single `git rebase
-	// --update-refs` over the whole chain: finishing it moves every branch,
-	// not just the one it stopped in.
-	UpdateRefs bool `json:"update_refs,omitempty"`
 	// resumed is set for gx sync --continue.
 	resumed bool
 	// start holds the branch heads as this run found them. A failed run puts
@@ -119,6 +115,15 @@ func (s *syncState) save() error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
+	// A nil map would be written as null, which loading refuses.
+	for _, m := range []*map[string]string{&s.OldHeads, &s.ForkPoints, &s.Leases} {
+		if *m == nil {
+			*m = map[string]string{}
+		}
+	}
+	if s.OwnCommits == nil {
+		s.OwnCommits = map[string]int{}
+	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
@@ -142,12 +147,70 @@ func loadSyncState() (*syncState, error) {
 	if err != nil {
 		return nil, err
 	}
-	var s syncState
-	if err := json.Unmarshal(data, &s); err != nil {
-		return nil, fmt.Errorf("can't read %s (not a sync state); delete it and run gx sync again", path)
+	s, err := decodeSyncState(data)
+	if err != nil {
+		return nil, fmt.Errorf("can't read %s (not a sync state: %s); delete it and run gx sync again", path, err)
 	}
 	if err := s.validate(); err != nil {
 		return nil, fmt.Errorf("can't read %s (%s); delete it and run gx sync again", path, err)
+	}
+	return s, nil
+}
+
+// syncStateFields lists every field of a saved state, and whether it must be
+// there. Fields left out when empty are optional.
+var syncStateFields = []struct {
+	name     string
+	required bool
+}{
+	{"chain", true}, {"parents", true}, {"old_heads", true}, {"fork_points", true},
+	{"own_commits", true}, {"leases", true}, {"original_branch", true}, {"original_sha", true},
+	{"stopped_at", false}, {"pushed", false}, {"finished", false},
+}
+
+// decodeSyncState reads a saved state strictly: the top level must be an
+// object holding every required field, and no field, list item or map value
+// may be null. encoding/json would read a null as the zero value, so a
+// damaged count of null would pass as 0.
+func decodeSyncState(data []byte) (*syncState, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil || top == nil {
+		return nil, errors.New("not an object")
+	}
+	isNull := func(raw json.RawMessage) bool { return string(raw) == "null" }
+	for _, f := range syncStateFields {
+		name := f.name
+		raw, ok := top[name]
+		if !ok {
+			if f.required {
+				return nil, fmt.Errorf("no %s", name)
+			}
+			continue
+		}
+		if isNull(raw) {
+			return nil, fmt.Errorf("%s is null", name)
+		}
+		// Lists and maps may not hold a null either. A value of the wrong
+		// kind fails here or in the typed decode below.
+		var items []json.RawMessage
+		var entries map[string]json.RawMessage
+		if json.Unmarshal(raw, &items) == nil {
+			for _, v := range items {
+				if isNull(v) {
+					return nil, fmt.Errorf("%s holds a null", name)
+				}
+			}
+		} else if json.Unmarshal(raw, &entries) == nil {
+			for _, v := range entries {
+				if isNull(v) {
+					return nil, fmt.Errorf("%s holds a null", name)
+				}
+			}
+		}
+	}
+	var s syncState
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil, errors.New("a field has the wrong type")
 	}
 	return &s, nil
 }
@@ -312,8 +375,17 @@ func runSync(cmd *cobra.Command, args []string) error {
 	state.start = state.OldHeads
 	var problems []string
 	_, before := state.view()
+	leftOn := stoppedSyncParentHeads()
 	for i, b := range syncBranches {
-		fork, _ := git.ForkPointWith(before.IsAncestor, heads[b], heads[parents[i+1]], cfg.ParentHeadOf(b))
+		recorded := cfg.ParentHeadOf(b)
+		// A branch the stopped sync was rebasing sits on the commit that sync
+		// left its parent on, once the user finished the rebase: that is where
+		// its own commits start, even if the parent was amended or reset since.
+		if c := leftOn[parents[i+1]]; before.IsAncestor(c, heads[b]) &&
+			!(before.IsAncestor(recorded, heads[b]) && before.IsAncestor(c, recorded)) {
+			recorded = c
+		}
+		fork, _ := git.ForkPointWith(before.IsAncestor, heads[b], heads[parents[i+1]], recorded)
 		if fork == "" {
 			problems = append(problems, fmt.Sprintf("%s and %s have no common history", b, parents[i+1]))
 		}
@@ -374,7 +446,13 @@ func runSync(cmd *cobra.Command, args []string) error {
 
 	var ok bool
 	if blocker == "" {
-		ok = syncUpdateRefs(state)
+		switch syncUpdateRefs(state) {
+		case updateRefsDone:
+			ok = true
+		case updateRefsConflict:
+			ui.PrintInfo("A commit conflicts. Rebasing branch by branch (--onto) to stop in the branch it belongs to.")
+			ok = syncOnto(state)
+		}
 	} else {
 		ui.PrintInfo(fmt.Sprintf("Rebasing branch by branch (--onto): %s.", blocker))
 		ok = syncOnto(state)
@@ -383,6 +461,16 @@ func runSync(cmd *cobra.Command, args []string) error {
 		return syncStopped(cfg, state)
 	}
 	return finishSync(cfg, state)
+}
+
+// stoppedSyncParentHeads returns, from a sync that stopped and is now
+// planned afresh, the commit it left each finished branch on. Without a
+// readable saved state it returns nothing.
+func stoppedSyncParentHeads() map[string]string {
+	if prev, err := loadSyncState(); err == nil && prev != nil {
+		return prev.Finished
+	}
+	return nil
 }
 
 // continueSync resumes a sync that stopped on a conflict, once the user has
@@ -394,13 +482,10 @@ func runSync(cmd *cobra.Command, args []string) error {
 //
 //	(a) every branch the sync finished is still on the commit it left it
 //	    on; for a pushed branch that is the commit pushed (its lease);
-//	(b) the branches the stopped rebase moves (the branch it stopped in, or
-//	    every branch for an --update-refs rebase) are either back on their
-//	    pre-sync commit (the rebase was aborted) or contain their parent: the
-//	    commits on top, including the resolution and any added since, are
-//	    the branch's own. When the parent got more commits after the rebase,
-//	    the branch may only hold its own commits on top of where the rebase
-//	    left the parent, and is moved onto the parent's new tip;
+//	(b) the branch the sync stopped in is either back on its pre-sync
+//	    commit (the rebase was aborted) or contains its parent: the commits
+//	    on top, including the resolution and any added since, are the
+//	    branch's own;
 //	(c) the root and every branch the sync hasn't reached are still on their
 //	    pre-sync commits;
 //	(d) the checks a fresh gx sync makes first still pass: no rebase in
@@ -496,16 +581,8 @@ func refuseProblems(problems []string, root string, noFetch bool) error {
 	return nil
 }
 
-// rebasing reports whether the stopped rebase moves b.
-func (s *syncState) rebasing(b string) bool {
-	if s.UpdateRefs {
-		return indexOf(s.Chain, b) > 0
-	}
-	return b == s.Stopped
-}
-
-// checkContinuable checks rules (a) to (c) of continueSync, taking each
-// branch the stopped rebase moved as the user left it.
+// checkContinuable checks rules (a) to (c) of continueSync, taking the
+// branch the sync stopped in as the user left it.
 func checkContinuable(state *syncState) error {
 	heads, _ := state.view()
 	root := state.Chain[0]
@@ -533,7 +610,7 @@ func checkContinuable(state *syncState) error {
 		case sha == state.OldHeads[b]:
 			// Not reached yet, or its rebase was aborted: it is rebased from
 			// its fork point as planned.
-		case state.rebasing(b):
+		case b == state.Stopped:
 			if err := acceptResolved(state, i); err != nil {
 				return err
 			}
@@ -544,12 +621,11 @@ func checkContinuable(state *syncState) error {
 	return nil
 }
 
-// acceptResolved takes chain[i], moved by the stopped rebase, as the user
-// left it. When it contains its parent's tip, every commit on top counts as
-// its own, including the resolution and commits added since. After an
-// --update-refs rebase the parent may have got more commits since: then the
-// branch must hold no more than its own commits on top of where the rebase
-// left the parent, and it is rebased from there onto the parent's tip.
+// acceptResolved takes chain[i], the branch the sync stopped in, as the user
+// left it. Its parent is the root or a finished branch, both checked to be
+// where the sync left them, so it is the commit the stopped rebase moved the
+// branch onto. When the branch contains it, every commit on top counts as
+// the branch's own, including the resolution and commits added since.
 func acceptResolved(state *syncState, i int) error {
 	b, p := state.Chain[i], state.Parents[i]
 	heads, graph := state.view()
@@ -559,16 +635,6 @@ func acceptResolved(state *syncState, i int) error {
 			state.OwnCommits[b] = n
 		}
 		return nil
-	}
-	if state.UpdateRefs && i > 1 && heads[p] != state.OldHeads[p] {
-		base, err := git.MergeBase(heads[p], heads[b])
-		if err == nil && graph.IsAncestor(heads[state.Chain[0]], base) {
-			if n := graph.CountNew(base, heads[b]); n >= 0 && n <= state.OwnCommits[b] {
-				state.ForkPoints[b] = base
-				return nil
-			}
-		}
-		return fmt.Errorf("%s changed since the sync stopped, and %s got new commits too. Run gx sync again", b, p)
 	}
 	return fmt.Errorf("%s changed since the sync stopped and does not contain %s. Run gx sync again", b, p)
 }
@@ -621,12 +687,18 @@ func syncStopped(cfg *stack.Config, state *syncState) error {
 		}
 		return fmt.Errorf("stack rebase failed")
 	}
-	// A branch counts as finished when it sits on its parent and that parent
-	// is the root or finished too, so nothing is pushed on top of a stale parent.
+	// A branch counts as finished when it comes before the one the sync
+	// stopped in, sits on its parent and that parent is the root or finished
+	// too, so nothing is pushed on top of a stale parent. Branches after the
+	// stop are left alone, even one that already sits on its parent.
 	var done []string
 	finished := map[string]bool{state.Chain[0]: true}
-	for i := 1; i < len(state.Chain); i++ {
-		if b := state.Chain[i]; !state.rebasing(b) && finished[state.Parents[i]] && verifySynced(state, i) == nil {
+	stop := indexOf(state.Chain, state.Stopped)
+	if stop < 0 {
+		stop = len(state.Chain)
+	}
+	for i := 1; i < stop; i++ {
+		if b := state.Chain[i]; finished[state.Parents[i]] && verifySynced(state, i) == nil {
 			finished[b] = true
 			done = append(done, b)
 		}
@@ -782,10 +854,16 @@ func verifySynced(state *syncState, i int) error {
 // back where it was before the sync, and returns to the starting branch.
 func reportUnexpected(state *syncState, err error) {
 	ui.PrintError("Sync stopped: " + err.Error() + ". Nothing more was pushed.")
-	clearSyncState()
 	state.failed = true
 	restored, kept, left := restoreOldHeads(state)
 	state.forget()
+	// A --continue that put every branch back where it found them leaves the
+	// repo as the saved state describes it, so the state is kept: the run
+	// changed nothing, and gx sync starts afresh either way.
+	keep := state.resumed && len(kept) == 0 && len(left) == 0
+	if !keep {
+		clearSyncState()
+	}
 	if len(restored) > 0 {
 		when := "the sync"
 		if state.resumed {
@@ -802,6 +880,9 @@ func reportUnexpected(state *syncState, err error) {
 			fmt.Printf("    git branch -f %s %s\n", b, state.restorePoint(b))
 		}
 		fmt.Println("  (use git reset --keep <commit> for the branch you are on)")
+	}
+	if keep {
+		fmt.Println("  The stopped sync is kept: run gx sync --continue again, or gx sync to start over.")
 	}
 	if err := restoreOriginal(state); err != nil {
 		ui.PrintWarning(err.Error())
@@ -926,7 +1007,22 @@ func updateRefsBlocker(state *syncState, heads map[string]string) string {
 	return ""
 }
 
-func syncUpdateRefs(state *syncState) bool {
+// updateRefsResult is how a single --update-refs rebase of the whole chain went.
+type updateRefsResult int
+
+const (
+	updateRefsDone     updateRefsResult = iota // every branch is rebased
+	updateRefsFailed                           // it failed; see syncStopped
+	updateRefsConflict                         // it hit a conflict and was aborted: nothing changed
+)
+
+// syncUpdateRefs rebases a linear chain with one `git rebase --update-refs`.
+// On a conflict it aborts that rebase, which puts every branch back, so the
+// caller can redo the chain branch by branch and stop in the branch that
+// conflicts. Left stopped, the --update-refs rebase would move every branch
+// at once when the user finishes it, and gx sync --continue could no longer
+// tell the commits that rebase made from ones the user changed afterwards.
+func syncUpdateRefs(state *syncState) updateRefsResult {
 	chain := state.Chain
 	root, tip := chain[0], chain[len(chain)-1]
 	fmt.Printf("  Rebasing stack onto %s (using --update-refs)...\n", root)
@@ -938,42 +1034,36 @@ func syncUpdateRefs(state *syncState) bool {
 	// the rebase moves it directly.
 	if err := git.Checkout(tip); err != nil {
 		ui.PrintError(fmt.Sprintf("Failed to check out %s: %s", tip, err))
-		return false
+		return updateRefsFailed
 	}
-	state.Stopped, state.UpdateRefs = chain[1], true
+	state.Stopped = chain[1]
 	out, err := git.RunCombined(append([]string{"rebase", "--update-refs", "--onto", rootSHA, state.ForkPoints[chain[1]]}, git.NotAnOption(tip)...)...)
 	state.forget()
 	if err != nil {
-		if git.RebaseInProgress() {
-			state.Stopped = stoppedBranch(state)
+		if !git.RebaseInProgress() {
+			handleRebaseConflict(out, "gx sync --continue")
+			return updateRefsFailed
 		}
-		handleRebaseConflict(out, "gx sync --continue")
-		return false
+		if abortOut, err := git.RunCombined("rebase", "--abort"); err != nil {
+			ui.PrintError("Rebase conflict encountered, and git rebase --abort failed: " + strings.TrimSpace(abortOut))
+			fmt.Println("  Finish or abort the rebase by hand, then run gx sync again.")
+			// Nothing is saved or pushed: there is no sync to continue.
+			state.failed = true
+			return updateRefsFailed
+		}
+		state.Stopped = ""
+		return updateRefsConflict
 	}
-	state.Stopped, state.UpdateRefs = "", false
+	state.Stopped = ""
 	state.noteRewritten(chain[1:]...)
 	for i := 1; i < len(chain); i++ {
 		if err := verifySynced(state, i); err != nil {
 			reportUnexpected(state, err)
-			return false
+			return updateRefsFailed
 		}
 		ui.PrintSuccess(fmt.Sprintf("Rebased %s", chain[i]))
 	}
-	return true
-}
-
-// stoppedBranch returns the branch whose commit the stopped --update-refs
-// rebase is replaying: the first one in the chain that contains it.
-func stoppedBranch(state *syncState) string {
-	if commit := git.RunUnchecked("rev-parse", "--verify", "-q", "REBASE_HEAD"); commit != "" {
-		_, graph := state.view()
-		for _, b := range state.Chain[1:] {
-			if graph.IsAncestor(commit, state.OldHeads[b]) {
-				return b
-			}
-		}
-	}
-	return state.Chain[1]
+	return updateRefsDone
 }
 
 // syncOnto rebases each branch that isn't already on its parent's current
@@ -984,7 +1074,7 @@ func syncOnto(state *syncState) bool {
 		b := state.Chain[i]
 		if verifySynced(state, i) != nil {
 			heads, _ := state.view()
-			state.Stopped, state.UpdateRefs = b, false
+			state.Stopped = b
 			out, err := git.RunCombined(git.RebaseArgs("--onto", heads[state.Parents[i]], state.ForkPoints[b], b)...)
 			state.forget()
 			if err != nil {

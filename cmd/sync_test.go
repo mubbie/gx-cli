@@ -479,3 +479,50 @@ func TestSyncStateValidate(t *testing.T) {
 		}
 	}
 }
+
+// encoding/json reads a null as the zero value, so {"own_commits": {"C":
+// null}} passed as a count of 0: --continue rebased, failed its check, put
+// the branches back and deleted the saved state.
+func TestDecodeSyncStateRefusesNullsAndMissingFields(t *testing.T) {
+	sha := strings.Repeat("1", 40)
+	good := func() map[string]any {
+		return map[string]any{
+			"chain":           []any{"main", "A"},
+			"parents":         []any{"", "main"},
+			"old_heads":       map[string]any{"main": sha, "A": sha},
+			"fork_points":     map[string]any{"A": sha},
+			"own_commits":     map[string]any{"A": 1},
+			"leases":          map[string]any{},
+			"original_branch": "A",
+			"original_sha":    sha,
+		}
+	}
+	data, _ := json.Marshal(good())
+	if _, err := decodeSyncState(data); err != nil {
+		t.Fatalf("a good state was refused: %v", err)
+	}
+	for name, damage := range map[string]func(m map[string]any){
+		"null count":       func(m map[string]any) { m["own_commits"] = map[string]any{"A": nil} },
+		"null counts":      func(m map[string]any) { m["own_commits"] = nil },
+		"no counts":        func(m map[string]any) { delete(m, "own_commits") },
+		"no leases":        func(m map[string]any) { delete(m, "leases") },
+		"null original":    func(m map[string]any) { m["original_branch"] = nil },
+		"null chain item":  func(m map[string]any) { m["chain"] = []any{"main", nil} },
+		"null finished":    func(m map[string]any) { m["finished"] = nil },
+		"null stop":        func(m map[string]any) { m["stopped_at"] = nil },
+		"string count":     func(m map[string]any) { m["own_commits"] = map[string]any{"A": "1"} },
+		"fractional count": func(m map[string]any) { m["own_commits"] = map[string]any{"A": 1.5} },
+	} {
+		m := good()
+		damage(m)
+		data, _ := json.Marshal(m)
+		if _, err := decodeSyncState(data); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	for _, raw := range []string{"null", "[]", `"state"`, "{"} {
+		if _, err := decodeSyncState([]byte(raw)); err == nil {
+			t.Errorf("%s: accepted", raw)
+		}
+	}
+}

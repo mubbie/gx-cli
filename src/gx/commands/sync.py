@@ -87,10 +87,6 @@ class SyncState:
     # left the branch on. For a pushed branch that is the commit pushed,
     # which is also its lease.
     finished: dict[str, str] = field(default_factory=dict)
-    # Set when the stopped rebase is a single `git rebase --update-refs` over
-    # the whole chain: finishing it moves every branch, not just the one it
-    # stopped in.
-    update_refs: bool = False
     # Set for gx sync --continue. Not saved.
     _resumed: bool = field(default=False, repr=False)
     # The branch heads as this run found them; a failed run puts the branches
@@ -125,12 +121,6 @@ class SyncState:
         heads, _ = self.view()
         for branch in branches:
             self._rewritten[branch] = heads.get(branch, "")
-
-    def rebasing(self, branch: str) -> bool:
-        """True if the stopped rebase moves branch."""
-        if self.update_refs:
-            return branch in self.chain[1:]
-        return branch == self.stopped_at
 
     def restore_point(self, branch: str) -> str:
         """The commit a failed run puts branch back on: where this run found it."""
@@ -201,7 +191,7 @@ def _save_state(state: SyncState) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {f.name: getattr(state, f.name) for f in fields(state) if f.name != "failed" and not f.name.startswith("_")}
     # Written the same way as the Go version: these are left out when empty.
-    for name in ("stopped_at", "pushed", "finished", "update_refs"):
+    for name in ("stopped_at", "pushed", "finished"):
         if not data[name]:
             del data[name]
     tmp = path.with_name(path.name + ".tmp")
@@ -213,16 +203,43 @@ class _BadState(ValueError):
     pass
 
 
+# Every field of a saved state, and whether it must be there. Fields left out
+# when empty are optional.
+_STATE_FIELDS = (
+    ("chain", True), ("parents", True), ("old_heads", True), ("fork_points", True),
+    ("own_commits", True), ("leases", True), ("original_branch", True), ("original_sha", True),
+    ("stopped_at", False), ("pushed", False), ("finished", False),
+)
+
+
+def _check_present(data: Any) -> None:
+    """Refuse a state without an object at the top, a required field, or with a null anywhere.
+
+    The same checks, in the same order, as decodeSyncState in the Go version.
+    """
+    if not isinstance(data, dict):
+        raise _BadState("not an object")
+    for name, required in _STATE_FIELDS:
+        if name not in data:
+            if required:
+                raise _BadState(f"no {name}")
+            continue
+        value = data[name]
+        if value is None:
+            raise _BadState(f"{name} is null")
+        items = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+        if any(v is None for v in items):
+            raise _BadState(f"{name} holds a null")
+
+
 def _typed(value: Any, kind: type) -> Any:
-    """value checked against kind the way Go's encoding/json reads it: null is the zero value."""
-    if value is None:
-        return kind()
+    """value checked against kind the way Go's encoding/json reads it."""
     if kind is int:
         # JSON numbers with a fraction or exponent, and booleans, are not counts.
         if isinstance(value, bool) or not isinstance(value, int) or not -(2**63) <= value < 2**63:
-            raise _BadState("not a sync state")
+            raise _BadState("a field has the wrong type")
     elif not isinstance(value, kind):
-        raise _BadState("not a sync state")
+        raise _BadState("a field has the wrong type")
     return value
 
 
@@ -239,8 +256,11 @@ def _load_state() -> SyncState | None:
     if not path.exists():
         return None
     try:
-        # A top-level null reads as an empty state, as in Go.
-        data = _typed(json.loads(path.read_text(encoding="utf-8")), dict)
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise GitError(f"can't read {path} (not a sync state: not an object); delete it and run gx sync again") from exc
+    try:
+        _check_present(data)
         state = SyncState(
             chain=_str_list(data.get("chain")),
             parents=_str_list(data.get("parents")),
@@ -250,13 +270,12 @@ def _load_state() -> SyncState | None:
             leases=_map(data.get("leases"), str),
             original_branch=_typed(data.get("original_branch"), str),
             original_sha=_typed(data.get("original_sha"), str),
-            stopped_at=_typed(data.get("stopped_at"), str),
-            pushed=_str_list(data.get("pushed")),
-            finished=_map(data.get("finished"), str),
-            update_refs=_typed(data.get("update_refs"), bool),
+            stopped_at=_typed(data.get("stopped_at", ""), str),
+            pushed=_str_list(data.get("pushed", [])),
+            finished=_map(data.get("finished", {}), str),
         )
-    except (OSError, ValueError) as exc:
-        raise GitError(f"can't read {path} (not a sync state); delete it and run gx sync again") from exc
+    except _BadState as exc:
+        raise GitError(f"can't read {path} (not a sync state: {exc}); delete it and run gx sync again") from exc
     problem = state.validate()
     if problem:
         raise GitError(f"can't read {path} ({problem}); delete it and run gx sync again")
@@ -305,10 +324,15 @@ def _report_unexpected(state: SyncState, problem: str) -> None:
     the sync, and the starting branch is checked out again.
     """
     print_error(f"Sync stopped: {problem}. Nothing more was pushed.")
-    _clear_state()
     state.failed = True
     restored, kept, left = _restore_old_heads(state)
     state.forget()
+    # A --continue that put every branch back where it found them leaves the
+    # repo as the saved state describes it, so the state is kept: the run
+    # changed nothing, and gx sync starts afresh either way.
+    keep = state._resumed and not kept and not left
+    if not keep:
+        _clear_state()
     if restored:
         was = "it was" if len(restored) == 1 else "they were"
         when = RESUME if state._resumed else "the sync"
@@ -326,6 +350,8 @@ def _report_unexpected(state: SyncState, problem: str) -> None:
         for branch in left:
             console.print(f"    git branch -f {branch} {state.restore_point(branch)}", markup=False, highlight=False)
         console.print("  (use git reset --keep <commit> for the branch you are on)")
+    if keep:
+        console.print(f"  The stopped sync is kept: run {RESUME} again, or gx sync to start over.", markup=False)
     try:
         _restore_original(state)
     except typer.Exit:
@@ -410,8 +436,20 @@ def _update_refs_blocker(state: SyncState, heads: dict[str, str]) -> str:
     return ""
 
 
-def _sync_with_update_refs(state: SyncState) -> bool:
-    """Sync a linear chain with one `git rebase --update-refs`. Returns True on success."""
+_REFS_DONE, _REFS_FAILED, _REFS_CONFLICT = "done", "failed", "conflict"
+
+
+def _sync_with_update_refs(state: SyncState) -> str:
+    """Sync a linear chain with one `git rebase --update-refs`.
+
+    Returns _REFS_DONE when every branch is rebased, _REFS_FAILED when it
+    failed (see _sync_stopped), and _REFS_CONFLICT when it hit a conflict and
+    was aborted, which puts every branch back: the caller then redoes the
+    chain branch by branch and stops in the branch that conflicts. Left
+    stopped, the --update-refs rebase would move every branch at once when
+    the user finishes it, and gx sync --continue could no longer tell the
+    commits that rebase made from ones the user changed afterwards.
+    """
     chain = state.chain
     root, tip = chain[0], chain[-1]
     console.print(f"  Rebasing stack onto {root} (using --update-refs)...", markup=False)
@@ -423,37 +461,37 @@ def _sync_with_update_refs(state: SyncState) -> bool:
         checkout_branch(tip)
     except GitError as e:
         print_error(f"Failed to check out {tip}: {e}")
-        return False
-    state.stopped_at, state.update_refs = chain[1], True
+        return _REFS_FAILED
+    state.stopped_at = chain[1]
     heads, _ = state.view()
     fork = state.fork_points[chain[1]]
     result = _rebase(["rebase", "--update-refs", "--onto", heads[root], fork, *not_an_option(tip)])
     state.forget()
     if result.returncode != 0:
-        if rebase_in_progress():
-            state.stopped_at = _stopped_branch(state)
-        _handle_rebase_failure(result.stdout + result.stderr, RESUME)
-        return False
-    state.stopped_at, state.update_refs = "", False
+        if not rebase_in_progress():
+            _handle_rebase_failure(result.stdout + result.stderr, RESUME)
+            return _REFS_FAILED
+        aborted = _rebase(["rebase", "--abort"])
+        if aborted.returncode != 0:
+            print_error(
+                "Rebase conflict encountered, and git rebase --abort failed: "
+                + (aborted.stdout + aborted.stderr).strip()
+            )
+            console.print("  Finish or abort the rebase by hand, then run gx sync again.")
+            # Nothing is saved or pushed: there is no sync to continue.
+            state.failed = True
+            return _REFS_FAILED
+        state.stopped_at = ""
+        return _REFS_CONFLICT
+    state.stopped_at = ""
     state.note_rewritten(chain[1:])
     for i in range(1, len(chain)):
         problem = _verify_synced(state, i)
         if problem:
             _report_unexpected(state, problem)
-            return False
+            return _REFS_FAILED
         print_success(f"Rebased {chain[i]}")
-    return True
-
-
-def _stopped_branch(state: SyncState) -> str:
-    """The branch whose commit the stopped --update-refs rebase is replaying: the first in the chain containing it."""
-    commit = run_git(["rev-parse", "--verify", "-q", "REBASE_HEAD"], check=False)
-    if commit:
-        _, graph = state.view()
-        for branch in state.chain[1:]:
-            if graph.is_ancestor(commit, state.old_heads[branch]):
-                return branch
-    return state.chain[1]
+    return _REFS_DONE
 
 
 def _sync_with_onto(state: SyncState) -> bool:
@@ -463,7 +501,7 @@ def _sync_with_onto(state: SyncState) -> bool:
         branch = state.chain[i]
         if _verify_synced(state, i) is not None:
             heads, _ = state.view()
-            state.stopped_at, state.update_refs = branch, False
+            state.stopped_at = branch
             result = _rebase(rebase_args("--onto", heads[state.parents[i]], state.fork_points[branch], branch))
             state.forget()
             if result.returncode != 0:
@@ -636,12 +674,15 @@ def _sync_stopped(config: dict, state: SyncState) -> None:
             except typer.Exit:
                 pass
         raise typer.Exit(1)
-    # A branch counts as finished when it sits on its parent and that parent
-    # is the root or finished too, so nothing is pushed on top of a stale parent.
+    # A branch counts as finished when it comes before the one the sync
+    # stopped in, sits on its parent and that parent is the root or finished
+    # too, so nothing is pushed on top of a stale parent. Branches after the
+    # stop are left alone, even one that already sits on its parent.
     finished = {state.chain[0]}
-    for i in range(1, len(state.chain)):
+    stop = state.chain.index(state.stopped_at) if state.stopped_at in state.chain else len(state.chain)
+    for i in range(1, stop):
         branch = state.chain[i]
-        if not state.rebasing(branch) and state.parents[i] in finished and _verify_synced(state, i) is None:
+        if state.parents[i] in finished and _verify_synced(state, i) is None:
             finished.add(branch)
     done = [b for b in state.chain[1:] if b in finished]
     if done:
@@ -689,14 +730,13 @@ def _finish_sync(config: dict, state: SyncState) -> None:
 
 
 def _accept_resolved(state: SyncState, i: int) -> str | None:
-    """Take chain[i], moved by the stopped rebase, as the user left it.
+    """Take chain[i], the branch the sync stopped in, as the user left it.
 
-    When it contains its parent's tip, every commit on top counts as its own,
-    including the resolution and commits added since. After an --update-refs
-    rebase the parent may have got more commits since: then the branch must
-    hold no more than its own commits on top of where the rebase left the
-    parent, and it is rebased from there onto the parent's tip. Returns the
-    problem, or None.
+    Its parent is the root or a finished branch, both checked to be where the
+    sync left them, so it is the commit the stopped rebase moved the branch
+    onto. When the branch contains it, every commit on top counts as the
+    branch's own, including the resolution and commits added since. Returns
+    the problem, or None.
     """
     branch, parent = state.chain[i], state.parents[i]
     heads, graph = state.view()
@@ -706,19 +746,11 @@ def _accept_resolved(state: SyncState, i: int) -> str | None:
         if n > state.own_commits.get(branch, 0):
             state.own_commits[branch] = n
         return None
-    if state.update_refs and i > 1 and heads[parent] != state.old_heads[parent]:
-        base = run_git(["merge-base", heads[parent], heads[branch]], check=False)
-        if base and graph.is_ancestor(heads[state.chain[0]], base):
-            n = graph.count_new(base, heads[branch])
-            if 0 <= n <= state.own_commits.get(branch, 0):
-                state.fork_points[branch] = base
-                return None
-        return f"{branch} changed since the sync stopped, and {parent} got new commits too. Run gx sync again."
     return f"{branch} changed since the sync stopped and does not contain {parent}. Run gx sync again."
 
 
 def _check_continuable(state: SyncState) -> str | None:
-    """Rules (a) to (c) of _continue_sync; each branch the stopped rebase moved is taken as the user left it."""
+    """Rules (a) to (c) of _continue_sync; the branch the sync stopped in is taken as the user left it."""
     heads, _ = state.view()
     root = state.chain[0]
     if root not in heads:
@@ -745,7 +777,7 @@ def _check_continuable(state: SyncState) -> str | None:
             # Not reached yet, or its rebase was aborted: it is rebased from
             # its fork point as planned.
             continue
-        elif state.rebasing(branch):
+        elif branch == state.stopped_at:
             problem = _accept_resolved(state, i)
             if problem:
                 return problem
@@ -777,6 +809,18 @@ def _continue_plan(state: SyncState) -> list[str]:
     return actions
 
 
+def _stopped_sync_parent_heads() -> dict[str, str]:
+    """From a sync that stopped and is now planned afresh, the commit it left each finished branch on.
+
+    Without a readable saved state, nothing.
+    """
+    try:
+        state = _load_state()
+    except GitError:
+        return {}
+    return state.finished if state else {}
+
+
 def _continue_sync(dry_run: bool = False, no_fetch: bool = False) -> None:
     """Resume a sync that stopped on a conflict, once that rebase is finished (or aborted).
 
@@ -787,13 +831,9 @@ def _continue_sync(dry_run: bool = False, no_fetch: bool = False) -> None:
 
     (a) every branch the sync finished is still on the commit it left it on;
         for a pushed branch that is the commit pushed (its lease);
-    (b) the branches the stopped rebase moves (the branch it stopped in, or
-        every branch for an --update-refs rebase) are either back on their
-        pre-sync commit (the rebase was aborted) or contain their parent: the
-        commits on top, including the resolution and any added since, are the
-        branch's own. When the parent got more commits after the rebase, the
-        branch may only hold its own commits on top of where the rebase left
-        the parent, and is moved onto the parent's new tip;
+    (b) the branch the sync stopped in is either back on its pre-sync commit
+        (the rebase was aborted) or contains its parent: the commits on top,
+        including the resolution and any added since, are the branch's own;
     (c) the root and every branch the sync hasn't reached are still on their
         pre-sync commits;
     (d) the checks a fresh gx sync makes first still pass: no rebase in
@@ -961,10 +1001,18 @@ def sync(
     state._start = dict(state.old_heads)
     problems: list[str] = []
     _, before = state.view()
+    left_on = _stopped_sync_parent_heads()
     for i, branch in enumerate(sync_branches, 1):
-        fork, _ = fork_point(
-            heads[branch], heads[parents[i]], get_parent_head_config(config, branch) or "", ancestor=before.is_ancestor,
-        )
+        recorded = get_parent_head_config(config, branch) or ""
+        # A branch the stopped sync was rebasing sits on the commit that sync
+        # left its parent on, once the user finished the rebase: that is where
+        # its own commits start, even if the parent was amended or reset since.
+        left = left_on.get(parents[i], "")
+        if before.is_ancestor(left, heads[branch]) and not (
+            before.is_ancestor(recorded, heads[branch]) and before.is_ancestor(left, recorded)
+        ):
+            recorded = left
+        fork, _ = fork_point(heads[branch], heads[parents[i]], recorded, ancestor=before.is_ancestor)
         if not fork:
             problems.append(f"{branch} and {parents[i]} have no common history")
         state.fork_points[branch] = fork
@@ -1014,7 +1062,11 @@ def sync(
     _clear_state()
 
     if not blocker:
-        success = _sync_with_update_refs(state)
+        outcome = _sync_with_update_refs(state)
+        success = outcome == _REFS_DONE
+        if outcome == _REFS_CONFLICT:
+            print_info("A commit conflicts. Rebasing branch by branch (--onto) to stop in the branch it belongs to.")
+            success = _sync_with_onto(state)
     else:
         print_info(f"Rebasing branch by branch (--onto): {blocker}.")
         success = _sync_with_onto(state)
