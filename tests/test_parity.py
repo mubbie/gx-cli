@@ -433,6 +433,27 @@ def test_sync_never_rebases_the_trunk(tmp_path):
         assert r.git("rev-parse", "main", cwd=r.origin) == r.git("rev-parse", "main")
 
 
+def test_sync_ignores_unrelated_stacks_when_choosing_update_refs(tmp_path):
+    # Another stack on main made sync fall back to --onto "because of
+    # siblings", though only branches within the chain matter.
+    def setup(r: Repo) -> None:
+        linear_stack(r)
+        r.branch("other", "main", "o1")
+        r.stack({"A": "main", "B": "A", "other": "main"})
+        r.git("checkout", "-q", "B")
+
+    go, py = both(tmp_path / "dry", setup, ["sync", "--dry-run"])
+    for res in (go, py):
+        assert "will use --update-refs strategy" in res.out, res.out
+    go, py = both(tmp_path / "run", setup, ["sync", "--no-fetch"])
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert "using --update-refs" in res.out, res.out
+        assert r.subjects("B", "main") == ["b1", "a1"]
+        assert r.subjects("other", "main") == ["o1"]
+
+
 def test_sync_with_an_empty_middle_branch(tmp_path):
     # --update-refs never moves a branch with no commits of its own, so B was
     # rebased, A stayed behind and the sync stopped half-way.
@@ -1335,6 +1356,9 @@ def test_sync_continue_after_conflict_keeps_siblings_apart(tmp_path):
 
 def _two_conflict_stack(r: Repo) -> None:
     r.branch("A", "main", "a1")
+    # A branch pointing into the stack makes sync rebase branch by branch, so
+    # it stops once per conflicting branch.
+    r.git("branch", "marker")
     r.branch("B", "A")
     r.commit("b1", "cf1.txt", "from B\n")
     r.branch("C", "B")

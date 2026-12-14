@@ -226,7 +226,7 @@ func runSync(cmd *cobra.Command, args []string) error {
 			problems = append(problems, fmt.Sprintf("%s is checked out in another worktree (%s); switch that worktree to another branch first", b, path))
 		}
 	}
-	blocker := updateRefsBlocker(cfg, state, heads)
+	blocker := updateRefsBlocker(state, heads)
 
 	if dryRun {
 		strategy := "--update-refs strategy"
@@ -581,12 +581,12 @@ func restoreOldHeads(state *syncState) (restored, left []string) {
 // it finds inside the rebased range, so every branch must still contain its
 // parent's tip, and no other branch may point into that range (it would be
 // moved along).
-func updateRefsBlocker(cfg *stack.Config, state *syncState, heads map[string]string) string {
+func updateRefsBlocker(state *syncState, heads map[string]string) string {
 	chain := state.Chain
 	if !git.SupportsUpdateRefs() {
 		return "Git < 2.38"
 	}
-	if !isLinearChain(cfg, chain) {
+	if !isLinearChain(state) {
 		return "the stack has siblings"
 	}
 	for i := 2; i < len(chain); i++ {
@@ -830,12 +830,14 @@ func autoDetectChain(cfg *stack.Config) []string {
 	return chain
 }
 
-// isLinearChain returns true if each branch in chain[1:] has exactly one child
-// (the next branch in the chain), meaning there are no siblings.
-func isLinearChain(cfg *stack.Config, chain []string) bool {
-	for i := 0; i < len(chain)-1; i++ {
-		children := cfg.ChildrenOf(chain[i])
-		if len(children) != 1 || children[0] != chain[i+1] {
+// isLinearChain returns true if every branch of the chain is rebased onto
+// the branch just before it, meaning no two branches being synced share a
+// parent. Branches outside the chain, like another stack on the same trunk,
+// don't matter: --update-refs only moves what it replays, and anything
+// pointing into the rebased range is refused separately.
+func isLinearChain(state *syncState) bool {
+	for i := 2; i < len(state.Chain); i++ {
+		if state.Parents[i] != state.Chain[i-1] {
 			return false
 		}
 	}

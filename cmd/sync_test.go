@@ -283,3 +283,16 @@ func TestSyncContinueRefusesWhenTheRootMoved(t *testing.T) {
 		t.Fatalf("expected the moved root to be refused, got %v", err)
 	}
 }
+
+// Only siblings within the chain being synced rule out --update-refs; another
+// stack on the trunk used to force --onto too.
+func TestIsLinearChainLooksOnlyAtTheChain(t *testing.T) {
+	linear := &syncState{Chain: []string{"main", "A", "B"}, Parents: []string{"", "main", "A"}}
+	if !isLinearChain(linear) {
+		t.Fatal("main -> A -> B is linear")
+	}
+	siblings := &syncState{Chain: []string{"main", "A", "B", "C"}, Parents: []string{"", "main", "A", "A"}}
+	if isLinearChain(siblings) {
+		t.Fatal("B and C are siblings")
+	}
+}

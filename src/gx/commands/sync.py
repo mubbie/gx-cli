@@ -47,7 +47,6 @@ from gx.utils.git import (
 )
 from gx.utils.stack import (
     cycle_from,
-    get_children_config,
     get_descendants,
     get_parent_config,
     get_parent_head_config,
@@ -234,7 +233,7 @@ def _restore_old_heads(state: SyncState) -> tuple[list[str], list[str]]:
     return restored, left
 
 
-def _update_refs_blocker(config: dict, state: SyncState, heads: dict[str, str]) -> str:
+def _update_refs_blocker(state: SyncState, heads: dict[str, str]) -> str:
     """Why a single `git rebase --update-refs` can't sync this chain correctly, or "".
 
     It only updates the branches it finds inside the rebased range, so every
@@ -244,7 +243,7 @@ def _update_refs_blocker(config: dict, state: SyncState, heads: dict[str, str]) 
     chain = state.chain
     if not supports_update_refs():
         return "Git < 2.38"
-    if not _is_linear_chain(config, chain):
+    if not _is_linear_chain(state):
         return "the stack has siblings"
     for i in range(2, len(chain)):
         if state.fork_points[chain[i]] != heads[chain[i - 1]]:
@@ -344,12 +343,15 @@ def _chain_parents(config: dict, chain: list[str]) -> list[str]:
     return parents
 
 
-def _is_linear_chain(config: dict, chain: list[str]) -> bool:
-    """True if every branch but the tip has exactly one child: the next branch."""
-    for i in range(len(chain) - 1):
-        if get_children_config(config, chain[i]) != [chain[i + 1]]:
-            return False
-    return True
+def _is_linear_chain(state: SyncState) -> bool:
+    """True if every branch of the chain is rebased onto the branch just before it.
+
+    So no two branches being synced share a parent. Branches outside the
+    chain, like another stack on the same trunk, don't matter: --update-refs
+    only moves what it replays, and anything pointing into the rebased range
+    is refused separately.
+    """
+    return all(state.parents[i] == state.chain[i - 1] for i in range(2, len(state.chain)))
 
 
 def _rebase_in_progress() -> bool:
@@ -674,7 +676,7 @@ def sync(
                 f"{branch} is checked out in another worktree ({locked[branch]}); "
                 "switch that worktree to another branch first"
             )
-    blocker = _update_refs_blocker(config, state, heads)
+    blocker = _update_refs_blocker(state, heads)
 
     if dry_run:
         strategy = "--update-refs strategy" if not blocker else f"--onto strategy ({blocker})"

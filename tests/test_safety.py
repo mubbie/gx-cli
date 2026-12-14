@@ -375,3 +375,17 @@ def test_undo_and_redo_staged_files_before_first_commit(tmp_path, monkeypatch):
     result = runner.invoke(app, ["redo"], input="y\n")
     assert result.exit_code == 0, result.output
     assert git(tmp_path, "status", "--porcelain") == "A  a.txt"
+
+
+def test_messages_keep_square_brackets(capsys):
+    # Rich took git's "[rejected]" (and usage text like "[branch]") for markup
+    # and dropped it from warnings and errors.
+    from gx.utils.display import print_dry_run, print_error, print_warning
+
+    print_warning("Failed to push main: ! [rejected] main -> main (fetch first)")
+    print_error("Usage: gx retarget [branch] <new-target>")
+    print_dry_run(["Would run: git log [x]"])
+    out = capsys.readouterr().out
+    assert "[rejected]" in out
+    assert "[branch]" in out
+    assert "[x]" in out
