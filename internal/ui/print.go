@@ -1,14 +1,26 @@
 package ui
 
-import "fmt"
+import (
+	"fmt"
+	"sync/atomic"
+)
+
+var errorPrinted atomic.Bool
+
+// ErrorPrinted reports whether PrintError has been called. The CLI exits
+// non-zero when a command reported an error, even if it returned nil.
+func ErrorPrinted() bool {
+	return errorPrinted.Load()
+}
 
 // PrintSuccess prints a green success message.
 func PrintSuccess(msg string) {
 	fmt.Println(SuccessStyle.Render("OK") + " " + msg)
 }
 
-// PrintError prints a red error message.
+// PrintError prints a red error message and marks the run as failed.
 func PrintError(msg string) {
+	errorPrinted.Store(true)
 	fmt.Println(ErrorStyle.Render("ERROR") + " " + msg)
 }
 
