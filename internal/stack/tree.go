@@ -106,9 +106,10 @@ func BuildTree() *BranchStack {
 	// status without a separate `git branch --merged` call per parent.
 	for childName, meta := range cfg.Branches {
 		child, childOK := nodes[childName]
-		_, parentOK := nodes[meta.Parent]
+		parent, parentOK := nodes[meta.Parent]
 		if childOK && parentOK {
-			out, err := git.Run("rev-list", "--left-right", "--count", childName+"..."+meta.Parent)
+			// SHAs, not names: a tag named like the branch would win.
+			out, err := git.Run("rev-list", "--left-right", "--count", child.SHA+"..."+parent.SHA)
 			if err != nil {
 				continue
 			}

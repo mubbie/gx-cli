@@ -115,10 +115,12 @@ func EnsureRepo() error {
 	return nil
 }
 
-// CurrentBranch returns the current branch name.
+// CurrentBranch returns the current branch name. It reads the full ref:
+// `symbolic-ref --short` returns "heads/<name>" when a tag has the same name.
 func CurrentBranch() (string, error) {
-	branch, err := Run("symbolic-ref", "--short", "HEAD")
-	if err != nil || branch == "" {
+	ref, err := Run("symbolic-ref", "-q", "HEAD")
+	branch, ok := strings.CutPrefix(ref, "refs/heads/")
+	if err != nil || !ok || branch == "" {
 		return "", fmt.Errorf("HEAD is detached. Not on any branch")
 	}
 	return branch, nil

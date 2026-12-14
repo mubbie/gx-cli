@@ -143,7 +143,7 @@ func RecordRelationship(child, parent string) error {
 	if err != nil {
 		return err
 	}
-	parentHead, _ := git.Run("rev-parse", parent)
+	parentHead, _ := git.Run("rev-parse", "--verify", "-q", "refs/heads/"+parent)
 	cfg.Branches[child] = &BranchMeta{Parent: parent, ParentHead: parentHead}
 	return cfg.Save()
 }

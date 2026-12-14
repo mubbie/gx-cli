@@ -123,7 +123,7 @@ def record_relationship(child: str, parent: str) -> None:
     """Add or update a parent-child relationship with parent_head."""
     config = load_stack_config()
     try:
-        parent_head = run_git(["rev-parse", parent])
+        parent_head = run_git(["rev-parse", "--verify", "-q", f"refs/heads/{parent}"])
     except GitError:
         parent_head = ""
     config["branches"][child] = {"parent": parent, "parent_head": parent_head}
@@ -392,7 +392,10 @@ def build_branch_stack() -> BranchStack:
         if child not in nodes or parent not in nodes:
             continue
         try:
-            ahead, behind = run_git(["rev-list", "--left-right", "--count", f"{child}...{parent}"]).split()
+            # SHAs, not names: a tag named like the branch would win.
+            ahead, behind = run_git(
+                ["rev-list", "--left-right", "--count", f"{nodes[child].commit_sha}...{nodes[parent].commit_sha}"]
+            ).split()
             nodes[child].ahead = int(ahead)
             nodes[child].behind = int(behind)
             nodes[child].is_merged = nodes[child].ahead == 0

@@ -99,7 +99,9 @@ def ensure_git_repo(cwd: str | None = None) -> None:
 
 def get_current_branch(cwd: str | None = None) -> str:
     """Return the current branch name. Raises GitError if in detached HEAD."""
-    branch = run_git(["symbolic-ref", "--short", "HEAD"], cwd=cwd, check=False)
+    # The full ref: --short returns "heads/<name>" when a tag has the same name.
+    ref = run_git(["symbolic-ref", "-q", "HEAD"], cwd=cwd, check=False)
+    branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ""
     if not branch:
         raise GitError("HEAD is detached. Not on any branch.")
     return branch

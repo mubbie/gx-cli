@@ -209,3 +209,15 @@ func TestStashCount(t *testing.T) {
 		t.Errorf("expected 0 stashes, got %d", count)
 	}
 }
+
+// `symbolic-ref --short HEAD` says "heads/main" when a tag main exists.
+func TestCurrentBranchWithATagOfTheSameName(t *testing.T) {
+	dir := setupTestRepo(t)
+	chdir(t, dir)
+	if out, err := exec.Command("git", "-C", dir, "tag", "main").CombinedOutput(); err != nil {
+		t.Fatalf("git tag: %s", out)
+	}
+	if got, err := CurrentBranch(); err != nil || got != "main" {
+		t.Fatalf("CurrentBranch() = %q, %v; want main", got, err)
+	}
+}

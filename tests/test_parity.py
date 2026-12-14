@@ -1393,6 +1393,53 @@ def test_graph_shows_branches_named_like_tags(tmp_path):
         assert "A" in res.out.split("main", 1)[1]
 
 
+def tag_named_like_branches(r: Repo) -> None:
+    r.branch("v1", "main", "v1-c1")
+    r.git("tag", "v1", "refs/heads/v1")
+    r.commit("v1-c2")
+    r.branch("B", "v1", "b1")
+    r.stack({"B": "v1"})
+    r.git("tag", "B", "refs/heads/main")
+
+
+def test_stack_records_the_parent_branch_not_a_tag(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("v1", "main", "v1-c1")
+        r.git("tag", "v1", "refs/heads/v1")
+        r.commit("v1-c2")
+
+    go, py = both(tmp_path, setup, ["stack", "B", "v1"])
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert res.snap["stack"]["B"]["parent_head"] == res.repo.git("rev-parse", "refs/heads/v1")
+
+
+def test_graph_counts_against_the_branch_not_a_tag(tmp_path):
+    # A tag B at main made B look merged ("+ merged") and 0 ahead.
+    go, py = both(tmp_path, tag_named_like_branches, ["graph"])
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert "(+1/-0)" in res.out and "merged" not in res.out.split("Legend")[0], res.out
+
+
+@pytest.mark.parametrize("args", [["down"], ["parent"], ["undo", "--dry-run"], ["retarget", "main", "--dry-run"]])
+def test_current_branch_named_like_a_tag(tmp_path, args):
+    # symbolic-ref --short HEAD says "heads/B" when a tag B exists, so these
+    # commands looked up a branch that doesn't exist.
+    go, py = both(tmp_path, tag_named_like_branches, args, stdin="n\n")
+    for res in (go, py):
+        assert "heads/B" not in res.out, res.out
+        assert "Nothing to undo" not in res.out, res.out
+        assert res.code == 0, res.out
+
+
+def test_nuke_refuses_the_current_branch_named_like_a_tag(tmp_path):
+    go, py = both(tmp_path, tag_named_like_branches, ["nuke", "B", "--dry-run"])
+    for res in (go, py):
+        assert res.code != 0, res.out
+        assert "current branch" in res.out, res.out
+
+
 def test_stack_starts_from_the_branch_not_a_tag(tmp_path):
     def setup(r: Repo) -> None:
         r.branch("A", "main", "a1")

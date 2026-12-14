@@ -127,3 +127,13 @@ def test_commit_graph_agrees_with_git(git_repo):
             assert graph.is_ancestor(a, b) == gitmod.is_ancestor(a, b, cwd=repo), (a, b)
     for base, tip, want in [(a1, b2, 2), (m0, b2, 3), (m1, b2, 3), (b2, a1, 0), (m0, m1, 0), (lone, b2, 3)]:
         assert graph.count_new(base, tip) == want, (base, tip)
+
+
+def test_get_current_branch_with_a_tag_of_the_same_name(git_repo):
+    # `symbolic-ref --short HEAD` says "heads/main" when a tag main exists.
+    import subprocess
+
+    from gx.utils.git import get_current_branch
+
+    subprocess.run(["git", "tag", "main"], cwd=git_repo, check=True)
+    assert get_current_branch(cwd=str(git_repo)) == "main"
