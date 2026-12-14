@@ -546,10 +546,7 @@ func wasWere(n int) string {
 // overwritten. It returns the branches it moved and those it couldn't.
 func restoreOldHeads(state *syncState) (restored, left []string) {
 	if git.RebaseInProgress() {
-		for _, b := range state.Chain[1:] {
-			left = append(left, b)
-		}
-		return nil, left
+		return nil, append(left, state.Chain[1:]...)
 	}
 	heads := git.LocalBranchHeads()
 	current, _ := git.CurrentBranch()
