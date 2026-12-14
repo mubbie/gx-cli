@@ -165,3 +165,21 @@ def test_sync_without_push_remote_fails(stacked_repo, monkeypatch):
     assert result.exit_code == 1
     assert "Failed to push" in result.output
     assert "Stack sync complete" not in result.output
+
+
+def test_verify_synced_rejects_an_unknown_commit_count():
+    # count_new returns -1 when git can't count. That must fail the check
+    # (as in Go), not pass because the branch's own count is non-negative.
+    from gx.commands.sync import SyncState, _verify_synced
+
+    class Graph:
+        def is_ancestor(self, a: str, b: str) -> bool:
+            return True
+
+        def count_new(self, base: str, tip: str) -> int:
+            return -1
+
+    state = SyncState(chain=["main", "A"], parents=["", "main"], old_heads={}, own_commits={"A": 1})
+    state._heads = {"main": "m", "A": "a"}
+    state._graph = Graph()  # type: ignore[assignment]
+    assert _verify_synced(state, 1) is not None

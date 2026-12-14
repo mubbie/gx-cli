@@ -170,7 +170,7 @@ def _verify_synced(state: SyncState, i: int) -> str | None:
     # that the parent lacks.
     own = state.own_commits.get(branch, 0)
     got = graph.count_new(parent_tip, tip)
-    if own < 0 or got > own:
+    if got < 0 or got > own:
         return f"{branch} has {got} commits on top of {parent}, but only {own} of its own"
     return None
 
