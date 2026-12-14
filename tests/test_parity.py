@@ -100,15 +100,19 @@ class Repo:
         self.git("add", "--", path)
         self.git("commit", "-q", "-m", msg)
 
+    def ref(self, name: str) -> str:
+        """refs/heads/<name> for a local branch (so a tag of the same name is never used), else name."""
+        return f"refs/heads/{name}" if self.git("rev-parse", "--verify", "-q", f"refs/heads/{name}", check=False) else name
+
     def branch(self, name: str, parent: str, *commits: str) -> None:
-        self.git("checkout", "-q", "-b", name, parent)
+        self.git("checkout", "-q", "-b", name, self.ref(parent))
         for c in commits:
             self.commit(c)
 
     def stack(self, rel: dict[str, str]) -> None:
         """Write stack.json recording child -> parent with the parents' current heads."""
         branches = {
-            child: {"parent": parent, "parent_head": self.git("rev-parse", parent)}
+            child: {"parent": parent, "parent_head": self.git("rev-parse", self.ref(parent))}
             for child, parent in rel.items()
         }
         d = self.work / ".git" / "gx"
@@ -868,6 +872,60 @@ def test_nuke_glob(tmp_path):
 def test_nuke_option_like_name_is_not_passed_to_git(tmp_path):
     go, _ = both(tmp_path, lambda r: None, ["nuke", "--yes", "--", "--all"])
     assert go.code != 0
+
+
+def test_nuke_never_deletes_a_remote_tag(tmp_path):
+    # `git push origin --delete v1.0` deletes refs/tags/v1.0 when the remote
+    # branch is gone, so nuke deleted the release tag on origin.
+    def setup(r: Repo) -> None:
+        r.branch("v1.0", "main", "c1")
+        r.git("push", "-q", "origin", "refs/heads/v1.0:refs/heads/v1.0")
+        r.git("tag", "v1.0", "refs/heads/main")
+        r.git("push", "-q", "origin", "refs/tags/v1.0")
+        r.git("update-ref", "-d", "refs/heads/v1.0", cwd=r.origin)
+        r.git("checkout", "-q", "main")
+
+    go, py = both(tmp_path, setup, ["nuke", "v1.0"], stdin="y\n")
+    for res in (go, py):
+        r = res.repo
+        assert r.git("rev-parse", "--verify", "-q", "refs/tags/v1.0", cwd=r.origin, check=False), res.out
+        assert r.git("rev-parse", "--verify", "-q", "refs/heads/v1.0", check=False) == ""
+        assert r.git("rev-parse", "--verify", "-q", "refs/remotes/origin/v1.0", check=False) == ""
+
+
+def test_nuke_deletes_a_remote_branch_named_like_a_tag(tmp_path):
+    # With both refs/heads/v2.0 and refs/tags/v2.0 on origin, the bare name
+    # was ambiguous and the push failed.
+    def setup(r: Repo) -> None:
+        r.branch("v2.0", "main", "c1")
+        r.git("push", "-q", "origin", "refs/heads/v2.0:refs/heads/v2.0")
+        r.git("tag", "v2.0", "refs/heads/main")
+        r.git("push", "-q", "origin", "refs/tags/v2.0")
+        r.git("checkout", "-q", "main")
+
+    go, py = both(tmp_path, setup, ["nuke", "v2.0"], stdin="y\n")
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert r.git("rev-parse", "--verify", "-q", "refs/heads/v2.0", cwd=r.origin, check=False) == ""
+        assert r.git("rev-parse", "--verify", "-q", "refs/tags/v2.0", cwd=r.origin, check=False)
+
+
+def test_view_and_drift_compare_against_the_branch_not_a_tag(tmp_path):
+    # A tag named like the trunk was used instead of the branch: git resolves
+    # a bare name to a tag first.
+    def setup(r: Repo) -> None:
+        r.git("tag", "main", "HEAD")
+        r.commit("m2")
+        r.commit("m3")
+        r.branch("A", "main", "a1")
+        r.stack({"A": "main"})
+
+    for args in (["drift"], ["context"]):
+        go, py = both(tmp_path / args[0], setup, args)
+        for res in (go, py):
+            assert "0 behind" in res.out or "No divergence" in res.out, res.out
+            assert "2 behind" not in res.out and "3 ahead" not in res.out, res.out
 
 
 def test_sync_with_locked_index_changes_nothing(tmp_path):

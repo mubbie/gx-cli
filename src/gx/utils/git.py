@@ -256,6 +256,16 @@ def local_branch_exists(name: str, cwd: str | None = None) -> bool:
     return bool(run_git(["rev-parse", "--verify", "--quiet", f"refs/heads/{name}"], cwd=cwd, check=False))
 
 
+def branch_ref(name: str, cwd: str | None = None) -> str:
+    """refs/heads/<name> when name is a local branch, otherwise name unchanged.
+
+    Git resolves a bare name to a tag before a branch, so without this a tag
+    named like the branch would be used instead. A name that is not a local
+    branch (a tag, a SHA, a remote-tracking ref) is passed through.
+    """
+    return f"refs/heads/{name}" if local_branch_exists(name, cwd=cwd) else name
+
+
 def force_push_args() -> list[str]:
     """The force-push protection force_push_branches uses, for dry-run output."""
     if get_git_version()[:2] >= (2, 30):

@@ -13,6 +13,7 @@ from gx.utils.display import console, print_error, print_info, print_success, pr
 from gx.utils.git import (
     GitError,
     branch_exists,
+    branch_ref,
     ensure_git_repo,
     get_current_branch,
     get_head_branch,
@@ -34,7 +35,8 @@ def _gather_data(base: str) -> HandoffData:
     current = get_current_branch()
 
     # Commits
-    log_output = run_git(["log", "--oneline", "--no-decorate", f"{base}..HEAD"], check=False)
+    ref = branch_ref(base)
+    log_output = run_git(["log", "--oneline", "--no-decorate", f"{ref}..HEAD"], check=False)
     commits: list[tuple[str, str]] = []
     for line in log_output.strip().splitlines():
         if line:
@@ -43,7 +45,7 @@ def _gather_data(base: str) -> HandoffData:
                 commits.append((parts[0], parts[1]))
 
     # File stats summary
-    stat_output = run_git(["diff", "--stat", f"{base}...HEAD"], check=False)
+    stat_output = run_git(["diff", "--stat", f"{ref}...HEAD"], check=False)
     stat_summary = ""
     if stat_output:
         stat_lines = stat_output.strip().splitlines()
@@ -51,7 +53,7 @@ def _gather_data(base: str) -> HandoffData:
             stat_summary = stat_lines[-1].strip()
 
     # Changed files
-    files_output = run_git(["diff", "--name-only", f"{base}...HEAD"], check=False)
+    files_output = run_git(["diff", "--name-only", f"{ref}...HEAD"], check=False)
     files = [f for f in files_output.strip().splitlines() if f]
 
     return HandoffData(

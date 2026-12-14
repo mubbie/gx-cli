@@ -8,6 +8,7 @@ from gx.utils.config import DRIFT_MAX_COMMITS
 from gx.utils.display import console, print_error, print_info, print_success
 from gx.utils.git import (
     GitError,
+    branch_ref,
     ensure_git_repo,
     get_current_branch,
     get_head_branch,
@@ -82,14 +83,15 @@ def drift(
         raise typer.Exit(0)
 
     try:
-        merge_base = get_merge_base("HEAD", target_branch)
+        ref = branch_ref(target_branch)
+        merge_base = get_merge_base("HEAD", ref)
     except GitError:
         print_error(f"No common ancestor between {current} and {target_branch}.")
         raise typer.Exit(1)
 
     # Count ahead/behind
     try:
-        ab = run_git(["rev-list", "--left-right", "--count", f"HEAD...{target_branch}"])
+        ab = run_git(["rev-list", "--left-right", "--count", f"HEAD...{ref}"])
         ahead, behind = ab.split()
         ahead_n = int(ahead)
         behind_n = int(behind)
@@ -120,7 +122,7 @@ def drift(
 
     # Commits on target
     if behind_n > 0:
-        target_commits = _get_commits_between(merge_base, target_branch, limit=limit)
+        target_commits = _get_commits_between(merge_base, ref, limit=limit)
         console.print(f"[bold]Commits on {target_branch} (not on your branch):[/bold]")
         for c in target_commits:
             age = time_ago(c["date"])

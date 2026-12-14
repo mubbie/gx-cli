@@ -65,7 +65,7 @@ func runHandoff(cmd *cobra.Command, args []string) error {
 	}
 
 	// Gather commits
-	logOut := git.RunUnchecked("log", "--oneline", "--no-decorate", base+"..HEAD")
+	logOut := git.RunUnchecked("log", "--oneline", "--no-decorate", git.BranchRef(base)+"..HEAD")
 	var commits []handoffCommit
 	for _, line := range strings.Split(logOut, "\n") {
 		line = strings.TrimSpace(line)
@@ -84,7 +84,7 @@ func runHandoff(cmd *cobra.Command, args []string) error {
 	}
 
 	// File stats
-	statOut := git.RunUnchecked("diff", "--stat", base+"...HEAD")
+	statOut := git.RunUnchecked("diff", "--stat", git.BranchRef(base)+"...HEAD")
 	statSummary := ""
 	if statOut != "" {
 		lines := strings.Split(statOut, "\n")
@@ -92,7 +92,7 @@ func runHandoff(cmd *cobra.Command, args []string) error {
 	}
 
 	// Files
-	filesOut := git.RunUnchecked("diff", "--name-only", base+"...HEAD")
+	filesOut := git.RunUnchecked("diff", "--name-only", git.BranchRef(base)+"...HEAD")
 	var files []string
 	for _, f := range strings.Split(filesOut, "\n") {
 		f = strings.TrimSpace(f)

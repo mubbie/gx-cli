@@ -27,6 +27,17 @@ func LocalBranchExists(name string) bool {
 	return err == nil
 }
 
+// BranchRef returns refs/heads/<name> when name is a local branch, otherwise
+// name unchanged (a tag, a SHA or a remote-tracking ref given by the user).
+// Git resolves a bare name to a tag before a branch, so without this a tag
+// named like the branch would be used instead.
+func BranchRef(name string) string {
+	if LocalBranchExists(name) {
+		return "refs/heads/" + name
+	}
+	return name
+}
+
 // ForcePushArgs describes the force-push protection used by
 // ForcePushBranches, for dry-run output.
 func ForcePushArgs() []string {

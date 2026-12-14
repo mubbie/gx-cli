@@ -9,6 +9,7 @@ import typer
 from gx.utils.display import console, print_error, print_warning
 from gx.utils.git import (
     GitError,
+    branch_ref,
     ensure_git_repo,
     get_current_branch,
     get_git_dir,
@@ -55,7 +56,7 @@ def context() -> None:
                 # Check ahead/behind tracking branch
                 try:
                     ab = run_git(
-                        ["rev-list", "--left-right", "--count", f"{branch}...{tracking}"]
+                        ["rev-list", "--left-right", "--count", f"refs/heads/{branch}...{tracking}"]
                     )
                     ahead, behind = ab.split()
                     if ahead == "0" and behind == "0":
@@ -77,7 +78,7 @@ def context() -> None:
         if branch != head_branch:
             try:
                 ab = run_git(
-                    ["rev-list", "--left-right", "--count", f"{branch}...{head_branch}"]
+                    ["rev-list", "--left-right", "--count", f"refs/heads/{branch}...{branch_ref(head_branch)}"]
                 )
                 ahead, behind = ab.split()
                 pad = " " * max(0, 8 - len(head_branch))

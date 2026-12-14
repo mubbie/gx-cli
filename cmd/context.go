@@ -40,7 +40,7 @@ func runContext(cmd *cobra.Command, args []string) error {
 		// Tracking
 		tracking := git.RunUnchecked("rev-parse", "--abbrev-ref", branch+"@{upstream}")
 		if tracking != "" {
-			ahead, behind := git.AheadBehind(branch, tracking)
+			ahead, behind := git.AheadBehind("refs/heads/"+branch, tracking)
 			if ahead == 0 && behind == 0 {
 				fmt.Printf("%s  %s %s\n", ui.LabelStyle.Render("Tracking:"), tracking, ui.DimStyle.Render("(up to date)"))
 			} else {
@@ -61,7 +61,7 @@ func runContext(cmd *cobra.Command, args []string) error {
 		// vs HEAD branch
 		headBranch := git.HeadBranch()
 		if branch != headBranch {
-			ahead, behind := git.AheadBehind(branch, headBranch)
+			ahead, behind := git.AheadBehind("refs/heads/"+branch, git.BranchRef(headBranch))
 			aheadStr := ui.AddStyle.Render(fmt.Sprintf("%d ahead", ahead))
 			behindStr := ui.DelStyle.Render(fmt.Sprintf("%d behind", behind))
 			fmt.Printf("%s  %s, %s\n", ui.LabelStyle.Render(fmt.Sprintf("vs %s:", headBranch)), aheadStr, behindStr)

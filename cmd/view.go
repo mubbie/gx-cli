@@ -53,7 +53,7 @@ func runView(cmd *cobra.Command, args []string) error {
 	if _, ok := cfg.Branches[current]; !ok {
 		fmt.Println()
 		ui.PrintInfo(fmt.Sprintf("Current branch (%s) is not part of a stack.", current))
-		ahead, behind := git.AheadBehind(current, trunk)
+		ahead, behind := git.AheadBehind("refs/heads/"+current, git.BranchRef(trunk))
 		fmt.Printf("  vs %s: %d ahead, %d behind\n", trunk, ahead, behind)
 		fmt.Println()
 		fmt.Println("  Tip: Use `gx stack` to start stacking, or `gx graph` to see all branches.")
@@ -96,8 +96,8 @@ func runView(cmd *cobra.Command, args []string) error {
 		if meta != nil {
 			parent = meta.Parent
 		}
-		ahead, _ := git.AheadBehind(branch, parent)
-		age := git.TimeAgo(git.RunUnchecked("log", "-1", "--format=%aI", branch))
+		ahead, _ := git.AheadBehind("refs/heads/"+branch, git.BranchRef(parent))
+		age := git.TimeAgo(git.RunUnchecked("log", "-1", "--format=%aI", "refs/heads/"+branch))
 
 		parts := []string{fmt.Sprintf("  <- %-30s", ui.BranchStyle.Render(branch))}
 

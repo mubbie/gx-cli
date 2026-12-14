@@ -121,7 +121,7 @@ func runNuke(cmd *cobra.Command, args []string) error {
 			// A successful push --delete also removes the tracking ref. Only drop
 			// the tracking ref by hand when the remote branch is already gone, so
 			// a failed push (offline, no permission) leaves it in place.
-			if _, err := git.Run("push", "origin", "--delete", b); err == nil {
+			if _, err := git.Run("push", "origin", "--delete", "refs/heads/"+b); err == nil {
 				ui.PrintSuccess(fmt.Sprintf("Deleted remote branch origin/%s", b))
 			} else if strings.Contains(err.Error(), "remote ref does not exist") {
 				git.Run("branch", "-dr", "origin/"+b)

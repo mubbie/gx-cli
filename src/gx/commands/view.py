@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import typer
 
 from gx.utils.display import console, print_error, print_info
-from gx.utils.git import GitError, ensure_git_repo, get_current_branch, run_git, time_ago
+from gx.utils.git import GitError, branch_ref, ensure_git_repo, get_current_branch, run_git, time_ago
 from gx.utils.stack import get_descendants, get_stack_chain, load_stack_config
 
 
@@ -26,7 +26,7 @@ class ViewRow:
 
 def _get_ahead_behind(branch: str, parent: str) -> tuple[int, int]:
     try:
-        ab = run_git(["rev-list", "--left-right", "--count", f"{branch}...{parent}"])
+        ab = run_git(["rev-list", "--left-right", "--count", f"refs/heads/{branch}...{branch_ref(parent)}"])
         ahead, behind = ab.split()
         return int(ahead), int(behind)
     except (GitError, ValueError):
@@ -35,7 +35,7 @@ def _get_ahead_behind(branch: str, parent: str) -> tuple[int, int]:
 
 def _get_last_commit_age(branch: str) -> str:
     try:
-        date_str = run_git(["log", "-1", "--format=%aI", branch])
+        date_str = run_git(["log", "-1", "--format=%aI", f"refs/heads/{branch}"])
         return time_ago(date_str)
     except GitError:
         return ""

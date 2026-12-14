@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -256,5 +257,27 @@ func TestNukeKeepsRemoteWhenLocalDeleteFails(t *testing.T) {
 	runGx(t, work, "nuke", "wip", "--yes")
 	if out := gitT(t, origin, "branch", "--list", "wip"); out == "" {
 		t.Fatal("remote branch deleted although the local branch still exists")
+	}
+}
+
+// `git push origin --delete v1.0` deletes refs/tags/v1.0 on the remote when
+// the remote branch is already gone, so gx nuke deleted a release tag.
+func TestNukeNeverDeletesARemoteTag(t *testing.T) {
+	work, origin := newOriginRepo(t)
+	gitT(t, work, "checkout", "--quiet", "-b", "v1.0")
+	commitFile(t, work, "c1.txt")
+	gitT(t, work, "push", "--quiet", "origin", "refs/heads/v1.0:refs/heads/v1.0")
+	gitT(t, work, "tag", "v1.0", "refs/heads/main")
+	gitT(t, work, "push", "--quiet", "origin", "refs/tags/v1.0")
+	gitT(t, origin, "update-ref", "-d", "refs/heads/v1.0")
+	gitT(t, work, "checkout", "--quiet", "main")
+
+	withInput(t, "y\n")
+	if err := runGx(t, work, "nuke", "v1.0"); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, origin, "rev-parse", "--verify", "refs/tags/v1.0")
+	if out, err := exec.Command("git", "-C", work, "rev-parse", "--verify", "-q", "refs/heads/v1.0").Output(); err == nil {
+		t.Fatalf("local branch v1.0 still exists: %s", out)
 	}
 }

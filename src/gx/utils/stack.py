@@ -70,7 +70,7 @@ def _migrate_config(data: dict) -> dict:
         branches: dict[str, dict] = {}
         for child, parent in data["relationships"].items():
             try:
-                parent_head = run_git(["merge-base", child, parent])
+                parent_head = run_git(["merge-base", f"refs/heads/{child}", f"refs/heads/{parent}"])
             except GitError:
                 parent_head = ""
             branches[child] = {"parent": parent, "parent_head": parent_head}

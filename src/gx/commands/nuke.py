@@ -19,6 +19,7 @@ from gx.utils.display import (
 from gx.utils.git import (
     GitError,
     branch_exists,
+    branch_ref,
     ensure_git_repo,
     get_current_branch,
     get_head_branch,
@@ -51,7 +52,7 @@ def _get_branch_info(branch: str) -> dict:
 
     # Last commit info
     try:
-        ref = branch if info["local"] else f"origin/{branch}"
+        ref = f"refs/heads/{branch}" if info["local"] else f"refs/remotes/origin/{branch}"
         log_out = run_git(["log", "-1", "--format=%h %s %aI", ref], check=False)
         if log_out:
             parts = log_out.split(" ", 2)
@@ -67,8 +68,8 @@ def _get_branch_info(branch: str) -> dict:
     # Count unmerged commits
     try:
         head = get_head_branch()
-        ref = branch if info["local"] else f"origin/{branch}"
-        count_output = run_git(["rev-list", "--count", f"{head}..{ref}"], check=False)
+        ref = f"refs/heads/{branch}" if info["local"] else f"refs/remotes/origin/{branch}"
+        count_output = run_git(["rev-list", "--count", f"{branch_ref(head)}..{ref}"], check=False)
         info["unmerged_commits"] = int(count_output) if count_output else 0
     except (GitError, ValueError):
         info["unmerged_commits"] = 0
@@ -236,7 +237,7 @@ def nuke(
             # the tracking ref by hand when the remote branch is already gone, so
             # a failed push (offline, no permission) leaves it in place.
             try:
-                run_git(["push", "origin", "--delete", name])
+                run_git(["push", "origin", "--delete", f"refs/heads/{name}"])
                 print_success(f"Deleted remote branch origin/{name}")
             except GitError as e:
                 if "remote ref does not exist" in str(e):
