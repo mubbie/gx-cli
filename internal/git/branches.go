@@ -1,7 +1,7 @@
 package git
 
 import (
-	"path/filepath"
+	"path"
 	"strings"
 )
 
@@ -28,11 +28,19 @@ func matchRefs(pattern, prefix string) []string {
 		if name == pattern {
 			return []string{name}
 		}
-		if matched, _ := filepath.Match(pattern, name); matched {
+		if matchBranch(pattern, name) {
 			matches = append(matches, name)
 		}
 	}
 	return matches
+}
+
+// matchBranch reports whether a branch name matches a glob. Branch names
+// always use "/", so this is path.Match: filepath.Match on Windows takes "\"
+// for the separator (a * would match across "/") and gives up "\" escapes.
+func matchBranch(pattern, name string) bool {
+	matched, _ := path.Match(pattern, name)
+	return matched
 }
 
 // MergedBranches returns a set of branches merged into the given branch.

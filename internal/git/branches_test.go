@@ -100,3 +100,30 @@ func TestRemoteBranchExistsIsExact(t *testing.T) {
 		t.Fatal("a pattern matched as if it were a branch name")
 	}
 }
+
+// Globs never let * or ? cross a "/", and "\" escapes, on every OS: with
+// filepath.Match on Windows, gx nuke 'tmp/*' matched tmp/deep/two.
+func TestMatchBranchIsTheSameOnEveryOS(t *testing.T) {
+	cases := []struct {
+		pattern, name string
+		want          bool
+	}{
+		{"tmp/*", "tmp/one", true},
+		{"tmp/*", "tmp/deep/two", false},
+		{"tmp/*/*", "tmp/deep/two", true},
+		{"*", "tmp/one", false},
+		{"feat*", "feature/x", false},
+		{"tmp/?", "tmp/a", true},
+		{"tmp?a", "tmp/a", false},
+		{"tmp/[a-c]", "tmp/b", true},
+		{`tmp/\*`, "tmp/*", true},
+		{`tmp/\*`, "tmp/x", false},
+		{`a\?b`, "a?b", true},
+		{`a\?b`, "axb", false},
+	}
+	for _, c := range cases {
+		if got := matchBranch(c.pattern, c.name); got != c.want {
+			t.Errorf("matchBranch(%q, %q) = %v, want %v", c.pattern, c.name, got, c.want)
+		}
+	}
+}
