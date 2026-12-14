@@ -500,6 +500,23 @@ def test_undo_merge_commit_keeps_uncommitted_work(tmp_path):
     assert go.repo.subjects("HEAD")[0] == "m1"
 
 
+def test_undo_amended_merge_restores_the_merge(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("side", "main", "s1")
+        r.git("checkout", "-q", "main")
+        r.commit("m1")
+        r.git("merge", "-q", "--no-ff", "-m", "merge side", "side")
+        r.git("commit", "-q", "--amend", "-m", "merge side (amended)")
+
+    go, _ = both(tmp_path, setup, ["undo"], stdin="y\n")
+    assert go.code == 0, go.out
+    r = go.repo
+    assert r.subjects("HEAD")[:2] == ["merge side", "m1"]
+    # The merge itself is back, with both parents.
+    assert r.git("rev-parse", "HEAD") == r.git("rev-parse", "main@{2}")
+    assert len(r.git("rev-list", "--parents", "-n", "1", "HEAD").split()) == 3
+
+
 def test_undo_merge_conflict(tmp_path):
     def setup(r: Repo) -> None:
         r.branch("side", "main")

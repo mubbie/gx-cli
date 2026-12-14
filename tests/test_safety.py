@@ -314,3 +314,17 @@ def test_force_push_works_after_reflog_expiry(repo):
 
     assert gitmod.force_push_branches(["B"], expect=leases) == {"B": None}
     assert git(repo.parent / "origin.git", "rev-parse", "B") == git(repo, "rev-parse", "B")
+
+
+def test_undo_amended_merge_restores_the_merge(repo):
+    git(repo, "checkout", "-q", "-b", "side")
+    commit(repo, "side.txt")
+    git(repo, "checkout", "-q", "main")
+    commit(repo, "m1.txt")
+    git(repo, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    merge = git(repo, "rev-parse", "HEAD")
+    git(repo, "commit", "-q", "--amend", "-m", "merge side (amended)")
+    result = runner.invoke(app, ["undo"], input="y\n")
+    assert result.exit_code == 0, result.output
+    assert git(repo, "rev-parse", "HEAD") == merge
+

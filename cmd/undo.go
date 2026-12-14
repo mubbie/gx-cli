@@ -98,15 +98,18 @@ func detectUndoState() *undoState {
 	if shortHash == "" {
 		return nil
 	}
+	// Check for an amend first: amending a merge commit leaves a commit with
+	// two parents, and undoing that must restore the merge as it was before
+	// the amend, not drop the merge.
+	if strings.HasPrefix(action, "commit (amend)") {
+		return &undoState{undoAmend, "amended commit", "git reset --soft " + short + "@{1}",
+			[]string{"reset", "--soft", ref + "@{1}"}, "Restore pre-amend state. Your changes will be preserved."}
+	}
 	parents := strings.Fields(git.RunUnchecked("rev-list", "--parents", "-n", "1", "HEAD"))
 	if len(parents) > 2 {
 		return newUndoState(undoMergeCommit, fmt.Sprintf("merge commit \"%s\" (%s)", msg, shortHash),
 			"Reset to before the merge commit. Uncommitted changes are kept; git refuses if they would be overwritten.",
 			"reset", "--keep", "HEAD~1")
-	}
-	if strings.HasPrefix(action, "commit (amend)") {
-		return &undoState{undoAmend, "amended commit", "git reset --soft " + short + "@{1}",
-			[]string{"reset", "--soft", ref + "@{1}"}, "Restore pre-amend state. Your changes will be preserved."}
 	}
 	if isMerge || len(parents) < 2 {
 		// A fast-forward merge or a root commit: there is no single commit to drop.

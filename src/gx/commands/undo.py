@@ -143,6 +143,12 @@ def _detect_state() -> dict | None:
     commit = get_last_commit()
     if not commit:
         return None
+    # Check for an amend first: amending a merge commit leaves a commit with
+    # two parents, and undoing that must restore the merge as it was before
+    # the amend, not drop the merge.
+    if action.startswith("commit (amend)"):
+        return _state("amend", "amended commit", "Restore pre-amend state. Your changes will be preserved.",
+                      ["reset", "--soft", f"{ref}@{{1}}"], shown=f"git reset --soft {short}@{{1}}")
     parents = run_git(["rev-list", "--parents", "-n", "1", "HEAD"], check=False).split()
     if len(parents) > 2:
         return _state(
@@ -150,9 +156,6 @@ def _detect_state() -> dict | None:
             "Reset to before the merge commit. Uncommitted changes are kept; git refuses if they would be overwritten.",
             ["reset", "--keep", "HEAD~1"],
         )
-    if action.startswith("commit (amend)"):
-        return _state("amend", "amended commit", "Restore pre-amend state. Your changes will be preserved.",
-                      ["reset", "--soft", f"{ref}@{{1}}"], shown=f"git reset --soft {short}@{{1}}")
     if is_merge or len(parents) < 2:
         # A fast-forward merge or a root commit: there is no single commit to drop.
         return None
