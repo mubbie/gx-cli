@@ -55,3 +55,31 @@ def test_nuke_shows_a_markup_like_message(markup_repo):
     result = runner.invoke(app, ["nuke", "feat"], input="n\n")
     assert result.exit_code == 0, result.output
     assert "[WIP]" in result.output
+
+
+@pytest.mark.parametrize("path", ["we[/]ird", "[red]f.txt"])
+def test_who_table_title_is_plain_text(markup_repo, path):
+    # The table title ("Ownership of <path> ...") went to Rich as markup:
+    # "[/]" crashed it and "[red]" vanished.
+    if path == "we[/]ird":
+        (markup_repo / path).mkdir(parents=True)
+        (markup_repo / path / "x.txt").write_text("x\n")
+        _git(["add", "--", path], markup_repo)
+        _git(["commit", "-q", "-m", "dir"], markup_repo)
+    result = runner.invoke(app, ["who", "--", path])
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+    assert result.exit_code == 0, result.output
+    assert f"Ownership of {path}" in result.output
+
+
+def test_interactive_shelf_shows_messages_and_branches_as_is(markup_repo):
+    # The interactive list printed stash messages and branch names as
+    # markup: "[/]" crashed it and a branch named "red" vanished.
+    _git(["checkout", "-q", "-b", "red"], markup_repo)
+    (markup_repo / "README.md").write_text("changed\n")
+    _git(["stash", "push", "-q", "-m", "msg [/] here"], markup_repo)
+    result = runner.invoke(app, ["shelf"], input="q\n")
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+    assert result.exit_code == 0, result.output
+    assert "msg [/] here [red]" in result.output
+    assert "[/] stash [WIP] [feat]" in result.output

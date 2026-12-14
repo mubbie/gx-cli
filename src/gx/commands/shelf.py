@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import typer
+from rich.markup import escape
 
 from gx.utils.display import (
     confirm_action,
@@ -114,9 +115,9 @@ def _display_stashes(stashes: list[StashEntry], filter_text: str = "") -> None:
     for s in filtered:
         branch_str = f" [{s.branch}]" if s.branch else ""
         stats_str = f"  ({s.file_stats})" if s.file_stats else ""
-        console.print(
-            f"  [bold]{s.index}[/bold]  {s.relative_time:<15} {s.message}{branch_str}{stats_str}"
-        )
+        # The message and branch name are the user's text, not markup.
+        line = escape(f"{s.relative_time:<15} {s.message}{branch_str}{stats_str}")
+        console.print(f"  [bold]{s.index}[/bold]  {line}")
 
 
 def _run_inline_picker(stashes: list[StashEntry]) -> None:

@@ -76,9 +76,10 @@ def print_dry_run(actions: list[str]) -> None:
 
 
 def print_table(headers: list[str], rows: list[list[str]], title: str | None = None) -> None:
-    table = Table(title=title, show_header=True, header_style="bold", padding=(0, 2))
+    # The title can hold a path ("Ownership of src/[id]/page.tsx"): plain text too.
+    table = Table(title=escape(title) if title else None, show_header=True, header_style="bold", padding=(0, 2))
     for header in headers:
-        table.add_column(header)
+        table.add_column(escape(header))
     for row in rows:
         # Cells are data (commit messages, author names), never markup.
         table.add_row(*(escape(cell) for cell in row))
