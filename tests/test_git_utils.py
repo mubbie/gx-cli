@@ -104,3 +104,26 @@ def test_fork_point_survives_an_amended_parent(git_repo):
     main = _git(["rev-parse", "main"], git_repo).stdout.strip()
     assert gitmod.fork_point(b1, amended, a1, cwd=repo) == (a1, True)
     assert gitmod.fork_point(b1, amended, "", cwd=repo) == (main, False)
+
+
+def test_commit_graph_agrees_with_git(git_repo):
+    repo = str(git_repo)
+    m0 = _git(["rev-parse", "HEAD"], git_repo).stdout.strip()
+    _git(["checkout", "-q", "-b", "A"], git_repo)
+    a1 = _commit(git_repo, "a1.txt", "a1\n")
+    _git(["checkout", "-q", "-b", "B"], git_repo)
+    _commit(git_repo, "b1.txt", "b1\n")
+    b2 = _commit(git_repo, "b2.txt", "b2\n")
+    b1 = _git(["rev-parse", "B~1"], git_repo).stdout.strip()
+    _git(["checkout", "-q", "main"], git_repo)
+    m1 = _commit(git_repo, "m1.txt", "m1\n")
+    _git(["checkout", "-q", "--orphan", "lone"], git_repo)
+    lone = _commit(git_repo, "lone.txt", "lone\n")
+
+    graph = gitmod.CommitGraph([a1, b2], m1, cwd=repo)
+    commits = [m0, m1, a1, b1, b2, lone]
+    for a in commits:
+        for b in commits:
+            assert graph.is_ancestor(a, b) == gitmod.is_ancestor(a, b, cwd=repo), (a, b)
+    for base, tip, want in [(a1, b2, 2), (m0, b2, 3), (m1, b2, 3), (b2, a1, 0), (m0, m1, 0), (lone, b2, 3)]:
+        assert graph.count_new(base, tip) == want, (base, tip)

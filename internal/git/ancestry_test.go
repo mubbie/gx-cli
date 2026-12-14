@@ -112,3 +112,40 @@ func TestWorktreeBranchesSkipsTheCurrentWorktree(t *testing.T) {
 		t.Fatalf("elsewhere missing: %v", got)
 	}
 }
+
+// The graph must answer exactly as git does, for commits inside it, at its
+// edge, below it and unrelated to it.
+func TestGraphAgreesWithGit(t *testing.T) {
+	dir := setupTestRepo(t)
+	chdir(t, dir)
+	m0 := strings.TrimSpace(gitIn(t, dir, "rev-parse", "HEAD"))
+	gitIn(t, dir, "checkout", "-q", "-b", "A")
+	a1 := commitFile(t, dir, "a1.txt", "a1\n")
+	gitIn(t, dir, "checkout", "-q", "-b", "B")
+	b1 := commitFile(t, dir, "b1.txt", "b1\n")
+	b2 := commitFile(t, dir, "b2.txt", "b2\n")
+	gitIn(t, dir, "checkout", "-q", "main")
+	m1 := commitFile(t, dir, "m1.txt", "m1\n")
+	gitIn(t, dir, "checkout", "-q", "--orphan", "lone")
+	lone := commitFile(t, dir, "lone.txt", "lone\n")
+
+	g := LoadGraph([]string{a1, b2}, m1)
+	all := []string{m0, m1, a1, b1, b2, lone}
+	for _, a := range all {
+		for _, b := range all {
+			if got, want := g.IsAncestor(a, b), IsAncestor(a, b); got != want {
+				t.Errorf("IsAncestor(%s, %s) = %v, git says %v", a[:7], b[:7], got, want)
+			}
+		}
+	}
+	for _, c := range []struct {
+		base, tip string
+		want      int
+	}{
+		{a1, b2, 2}, {m0, b2, 3}, {m1, b2, 3}, {b2, a1, 0}, {m0, m1, 0}, {lone, b2, 3},
+	} {
+		if got := g.CountNew(c.base, c.tip); got != c.want {
+			t.Errorf("CountNew(%s, %s) = %d, want %d", c.base[:7], c.tip[:7], got, c.want)
+		}
+	}
+}

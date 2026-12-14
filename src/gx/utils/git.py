@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 from datetime import datetime, timezone
+from typing import Callable
 
 
 class GitError(Exception):
@@ -396,7 +397,96 @@ def integrated(upstream: str, tip: str, cwd: str | None = None) -> bool:
     return out.startswith("-")
 
 
-def fork_point(branch_tip: str, old_parent_tip: str, parent_head: str, cwd: str | None = None) -> tuple[str, bool]:
+class CommitGraph:
+    """The commits reachable from some tips but not from one excluded commit (a stack's root).
+
+    Answers the ancestry and commit-count questions sync asks about every
+    branch of a stack from one `git rev-list` instead of a git call per
+    branch, asking git only about commits outside the graph.
+    """
+
+    def __init__(self, tips: list[str], exclude: str, cwd: str | None = None) -> None:
+        self.exclude = exclude
+        self.cwd = cwd
+        self.parents: dict[str, list[str]] = {}
+        self._reach: dict[str, tuple[set[str], set[str]]] = {}
+        tips = [t for t in tips if t]
+        if not tips:
+            return
+        args = ["rev-list", "--parents", *tips] + ([f"^{exclude}"] if exclude else [])
+        result = run_git_process(args, cwd=cwd, timeout=_QUERY_TIMEOUT)
+        if result.returncode != 0:
+            return
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if fields:
+                self.parents[fields[0]] = fields[1:]
+
+    def _reach_from(self, commit: str) -> tuple[set[str], set[str]]:
+        """Everything reachable from commit inside the graph, and the parents just outside it."""
+        if commit in self._reach:
+            return self._reach[commit]
+        inside: set[str] = set()
+        edge: set[str] = set()
+        stack = [commit]
+        while stack:
+            cur = stack.pop()
+            if cur in inside:
+                continue
+            inside.add(cur)
+            for parent in self.parents.get(cur, []):
+                if parent in self.parents:
+                    stack.append(parent)
+                else:
+                    edge.add(parent)
+        self._reach[commit] = (inside, edge)
+        return inside, edge
+
+    def is_ancestor(self, a: str, b: str) -> bool:
+        """True if a is an ancestor of (or equal to) b."""
+        if not a or not b:
+            return False
+        if a == b:
+            return True
+        if b not in self.parents:
+            return is_ancestor(a, b, cwd=self.cwd)
+        inside, edge = self._reach_from(b)
+        if a in inside or a in edge:
+            return True
+        # Every path from b down to a commit inside the graph stays inside
+        # it, so the walk has seen it if it is there.
+        if a in self.parents:
+            return False
+        return is_ancestor(a, b, cwd=self.cwd)
+
+    def count_new(self, base: str, tip: str) -> int:
+        """Number of commits in base..tip that the excluded commit doesn't contain.
+
+        That is the full count when base contains the excluded commit, and
+        never more than it otherwise.
+        """
+        if tip not in self.parents:
+            if tip and self.exclude and (tip == self.exclude or is_ancestor(tip, self.exclude, cwd=self.cwd)):
+                return 0
+            return count_commits(base, tip, cwd=self.cwd)
+        inside, _ = self._reach_from(tip)
+        drop = self._reach_from(base)[0] if base in self.parents else set()
+        n = len(inside - drop)
+        if base not in self.parents and base and base != self.exclude:
+            # base is outside the graph. If the excluded commit contains it,
+            # none of the graph's commits are in base and n is right; if base
+            # is somewhere else entirely it may contain some, so ask git.
+            return min(n, count_commits(base, tip, cwd=self.cwd))
+        return n
+
+
+def fork_point(
+    branch_tip: str,
+    old_parent_tip: str,
+    parent_head: str,
+    cwd: str | None = None,
+    ancestor: Callable[[str, str], bool] | None = None,
+) -> tuple[str, bool]:
     """The commit after which a branch's own commits start.
 
     Takes the tip its parent had before anything was rebased and the
@@ -408,12 +498,16 @@ def fork_point(branch_tip: str, old_parent_tip: str, parent_head: str, cwd: str 
     commits. Returns (commit, exact); exact is False when the branch contains
     neither (the parent was amended or rebased and nothing was recorded), and
     the commit is then the merge base with the parent, or "" if that is
-    unknown too.
+    unknown too. ancestor replaces the ancestry check, e.g. with a
+    CommitGraph's is_ancestor.
     """
-    tip_ok = is_ancestor(old_parent_tip, branch_tip, cwd=cwd)
-    head_ok = bool(parent_head) and parent_head != old_parent_tip and is_ancestor(parent_head, branch_tip, cwd=cwd)
+    def anc(a: str, b: str) -> bool:
+        return ancestor(a, b) if ancestor is not None else is_ancestor(a, b, cwd=cwd)
+
+    tip_ok = anc(old_parent_tip, branch_tip)
+    head_ok = bool(parent_head) and parent_head != old_parent_tip and anc(parent_head, branch_tip)
     if tip_ok and head_ok:
-        return (old_parent_tip if is_ancestor(parent_head, old_parent_tip, cwd=cwd) else parent_head), True
+        return (old_parent_tip if anc(parent_head, old_parent_tip) else parent_head), True
     if tip_ok:
         return old_parent_tip, True
     if head_ok:

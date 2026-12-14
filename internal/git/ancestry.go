@@ -64,11 +64,17 @@ func Integrated(upstream, tip string) bool {
 // or rebased and nothing was recorded); the result is then the merge base
 // with the parent, or "" if that is unknown too.
 func ForkPoint(branchTip, oldParentTip, parentHead string) (fork string, exact bool) {
-	tipOK := IsAncestor(oldParentTip, branchTip)
-	headOK := parentHead != "" && parentHead != oldParentTip && IsAncestor(parentHead, branchTip)
+	return ForkPointWith(IsAncestor, branchTip, oldParentTip, parentHead)
+}
+
+// ForkPointWith is ForkPoint with the ancestry check supplied, such as a
+// Graph's IsAncestor.
+func ForkPointWith(isAncestor func(a, b string) bool, branchTip, oldParentTip, parentHead string) (fork string, exact bool) {
+	tipOK := isAncestor(oldParentTip, branchTip)
+	headOK := parentHead != "" && parentHead != oldParentTip && isAncestor(parentHead, branchTip)
 	switch {
 	case tipOK && headOK:
-		if IsAncestor(parentHead, oldParentTip) {
+		if isAncestor(parentHead, oldParentTip) {
 			return oldParentTip, true
 		}
 		return parentHead, true

@@ -38,7 +38,11 @@ type syncState struct {
 	OldHeads map[string]string `json:"old_heads"`
 	// ForkPoints holds, per branch, the commit after which its own commits
 	// start: only commits after it are moved onto the parent.
-	ForkPoints  map[string]string `json:"fork_points"`
+	ForkPoints map[string]string `json:"fork_points"`
+	// OwnCommits holds, per branch, how many commits it had after its fork
+	// point that the root doesn't contain: after the sync it may have no
+	// more than that on top of its parent.
+	OwnCommits  map[string]int    `json:"own_commits"`
 	Leases      map[string]string `json:"leases"`
 	Original    string            `json:"original_branch"`
 	OriginalSHA string            `json:"original_sha"`
@@ -47,7 +51,28 @@ type syncState struct {
 	// failed is set when a rebase finished but left a branch somewhere
 	// unexpected; nothing more may be pushed then.
 	failed bool
+	// heads and graph describe the branches as they are now; forget() drops
+	// them after anything is rebased.
+	heads map[string]string
+	graph *git.Graph
 }
+
+// view returns the current branch heads and the commit graph of the chain
+// above its root, loading them once (two git calls) for all the checks that
+// follow until the next rebase.
+func (s *syncState) view() (map[string]string, *git.Graph) {
+	if s.graph == nil {
+		s.heads = git.LocalBranchHeads()
+		tips := make([]string, 0, len(s.Chain))
+		for _, b := range s.Chain[1:] {
+			tips = append(tips, s.heads[b])
+		}
+		s.graph = git.LoadGraph(tips, s.heads[s.Chain[0]])
+	}
+	return s.heads, s.graph
+}
+
+func (s *syncState) forget() { s.heads, s.graph = nil, nil }
 
 func syncStatePath() (string, error) {
 	dir, err := git.GitDir()
@@ -168,6 +193,7 @@ func runSync(cmd *cobra.Command, args []string) error {
 		Parents:     parents,
 		OldHeads:    make(map[string]string, len(chain)),
 		ForkPoints:  make(map[string]string, len(chain)),
+		OwnCommits:  make(map[string]int, len(chain)),
 		Original:    original,
 		OriginalSHA: originalSHA,
 	}
@@ -175,12 +201,14 @@ func runSync(cmd *cobra.Command, args []string) error {
 		state.OldHeads[b] = heads[b]
 	}
 	var problems []string
+	_, before := state.view()
 	for i, b := range syncBranches {
-		fork, _ := git.ForkPoint(heads[b], heads[parents[i+1]], cfg.ParentHeadOf(b))
+		fork, _ := git.ForkPointWith(before.IsAncestor, heads[b], heads[parents[i+1]], cfg.ParentHeadOf(b))
 		if fork == "" {
 			problems = append(problems, fmt.Sprintf("%s and %s have no common history", b, parents[i+1]))
 		}
 		state.ForkPoints[b] = fork
+		state.OwnCommits[b] = before.CountNew(fork, heads[b])
 	}
 	locked := git.WorktreeBranches()
 	for _, b := range syncBranches {
@@ -389,7 +417,7 @@ func restoreOriginal(state *syncState) error {
 }
 
 func recordParentHeads(cfg *stack.Config, state *syncState, branches []string) error {
-	heads := git.LocalBranchHeads()
+	heads, _ := state.view()
 	for _, b := range branches {
 		p := state.Parents[indexOf(state.Chain, b)]
 		sha, ok := heads[p]
@@ -432,16 +460,18 @@ func pushSynced(state *syncState, branches []string) bool {
 // caught before anything is pushed.
 func verifySynced(state *syncState, i int) error {
 	b, p := state.Chain[i], state.Parents[i]
-	parentTip := git.RunUnchecked("rev-parse", "--verify", "-q", "refs/heads/"+p)
-	tip := git.RunUnchecked("rev-parse", "--verify", "-q", "refs/heads/"+b)
+	heads, graph := state.view()
+	parentTip, tip := heads[p], heads[b]
 	if parentTip == "" || tip == "" {
 		return fmt.Errorf("%s or %s no longer exists", b, p)
 	}
-	if !git.IsAncestor(parentTip, tip) {
+	if !graph.IsAncestor(parentTip, tip) {
 		return fmt.Errorf("%s does not contain the current %s", b, p)
 	}
-	own := git.CountCommits(state.ForkPoints[b], state.OldHeads[b])
-	if got := git.CountCommits(parentTip, tip); own < 0 || got > own {
+	// The parent contains the root, so this counts every commit of b's
+	// that the parent lacks.
+	own := state.OwnCommits[b]
+	if got := graph.CountNew(parentTip, tip); got < 0 || got > own {
 		return fmt.Errorf("%s has %d commits on top of %s, but only %d of its own", b, got, p, own)
 	}
 	return nil
@@ -501,7 +531,8 @@ func syncUpdateRefs(state *syncState) bool {
 	chain := state.Chain
 	root, tip := chain[0], chain[len(chain)-1]
 	fmt.Printf("  Rebasing stack onto %s (using --update-refs)...\n", root)
-	rootSHA := git.RunUnchecked("rev-parse", "--verify", "-q", "refs/heads/"+root)
+	heads, _ := state.view()
+	rootSHA := heads[root]
 	// --update-refs never moves a branch that is checked out, and the branch
 	// sync was started from still counts as checked out while git rebases
 	// another one. Start from the tip so only the tip is checked out, and
@@ -512,6 +543,7 @@ func syncUpdateRefs(state *syncState) bool {
 	}
 	state.Stopped = chain[1]
 	out, err := git.RunCombined("rebase", "--update-refs", "--onto", rootSHA, state.ForkPoints[chain[1]], tip)
+	state.forget()
 	if err != nil {
 		handleRebaseConflict(out, "gx sync --continue")
 		return false
@@ -534,9 +566,10 @@ func syncOnto(state *syncState) bool {
 	for i := 1; i < len(state.Chain); i++ {
 		b := state.Chain[i]
 		if verifySynced(state, i) != nil {
-			parentSHA := git.RunUnchecked("rev-parse", "--verify", "-q", "refs/heads/"+state.Parents[i])
+			heads, _ := state.view()
 			state.Stopped = b
-			out, err := git.RunCombined(git.RebaseArgs("--onto", parentSHA, state.ForkPoints[b], b)...)
+			out, err := git.RunCombined(git.RebaseArgs("--onto", heads[state.Parents[i]], state.ForkPoints[b], b)...)
+			state.forget()
 			if err != nil {
 				handleRebaseConflict(out, "gx sync --continue")
 				return false

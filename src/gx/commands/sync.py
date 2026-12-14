@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import List, Optional
 
@@ -22,10 +22,10 @@ from gx.utils.display import (
     print_warning,
 )
 from gx.utils.git import (
+    CommitGraph,
     GitError,
     check_upstream,
     checkout_branch,
-    count_commits,
     ensure_git_repo,
     force_push_args,
     force_push_branches,
@@ -35,7 +35,6 @@ from gx.utils.git import (
     get_git_version,
     get_local_branch_heads,
     integrated_remote_tips,
-    is_ancestor,
     is_clean_working_tree,
     rebase_args,
     rebase_in_progress,
@@ -73,6 +72,9 @@ class SyncState:
     parents: list[str]
     old_heads: dict[str, str]
     fork_points: dict[str, str] = field(default_factory=dict)
+    # Per branch, how many commits it had after its fork point that the root
+    # doesn't contain: after the sync it may have no more on top of its parent.
+    own_commits: dict[str, int] = field(default_factory=dict)
     leases: dict[str, str] = field(default_factory=dict)
     original_branch: str = ""
     original_sha: str = ""
@@ -81,6 +83,22 @@ class SyncState:
     # Set when a rebase finished but left a branch somewhere unexpected;
     # nothing more may be pushed then. Not saved.
     failed: bool = False
+    # The branch heads and the commit graph of the chain as they are now;
+    # forget() drops them after anything is rebased. Not saved.
+    _heads: dict[str, str] | None = field(default=None, repr=False)
+    _graph: CommitGraph | None = field(default=None, repr=False)
+
+    def view(self) -> tuple[dict[str, str], CommitGraph]:
+        """Current branch heads and the chain's commit graph, loaded once (two git calls) until the next rebase."""
+        if self._heads is None or self._graph is None:
+            self._heads = get_local_branch_heads()
+            tips = [self._heads.get(b, "") for b in self.chain[1:]]
+            self._graph = CommitGraph(tips, self._heads.get(self.chain[0], ""))
+        return self._heads, self._graph
+
+    def forget(self) -> None:
+        self._heads = None
+        self._graph = None
 
 
 def _state_path() -> Path:
@@ -90,8 +108,7 @@ def _state_path() -> Path:
 def _save_state(state: SyncState) -> None:
     path = _state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = asdict(state)
-    data.pop("failed")
+    data = {f.name: getattr(state, f.name) for f in fields(state) if f.name != "failed" and not f.name.startswith("_")}
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     os.replace(tmp, path)
@@ -108,6 +125,7 @@ def _load_state() -> SyncState | None:
             parents=list(data["parents"]),
             old_heads=dict(data["old_heads"]),
             fork_points=dict(data.get("fork_points") or {}),
+            own_commits={k: int(v) for k, v in (data.get("own_commits") or {}).items()},
             leases=dict(data.get("leases") or {}),
             original_branch=data.get("original_branch", ""),
             original_sha=data.get("original_sha", ""),
@@ -133,10 +151,6 @@ def _rebase(args: list[str]) -> subprocess.CompletedProcess[str]:
     return run_git_process(args)
 
 
-def _sha(branch: str) -> str:
-    return run_git(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], check=False)
-
-
 def _verify_synced(state: SyncState, i: int) -> str | None:
     """Check chain[i] sits on its parent's current tip with only its own commits on top.
 
@@ -145,13 +159,16 @@ def _verify_synced(state: SyncState, i: int) -> str | None:
     or None.
     """
     branch, parent = state.chain[i], state.parents[i]
-    parent_tip, tip = _sha(parent), _sha(branch)
+    heads, graph = state.view()
+    parent_tip, tip = heads.get(parent, ""), heads.get(branch, "")
     if not parent_tip or not tip:
         return f"{branch} or {parent} no longer exists"
-    if not is_ancestor(parent_tip, tip):
+    if not graph.is_ancestor(parent_tip, tip):
         return f"{branch} does not contain the current {parent}"
-    own = count_commits(state.fork_points.get(branch, ""), state.old_heads[branch])
-    got = count_commits(parent_tip, tip)
+    # The parent contains the root, so this counts every commit of branch's
+    # that the parent lacks.
+    own = state.own_commits.get(branch, 0)
+    got = graph.count_new(parent_tip, tip)
     if own < 0 or got > own:
         return f"{branch} has {got} commits on top of {parent}, but only {own} of its own"
     return None
@@ -209,7 +226,9 @@ def _sync_with_update_refs(state: SyncState) -> bool:
         print_error(f"Failed to check out {tip}: {e}")
         return False
     state.stopped_at = chain[1]
-    result = _rebase(["rebase", "--update-refs", "--onto", _sha(root), state.fork_points[chain[1]], tip])
+    heads, _ = state.view()
+    result = _rebase(["rebase", "--update-refs", "--onto", heads[root], state.fork_points[chain[1]], tip])
+    state.forget()
     if result.returncode != 0:
         _handle_rebase_failure(result.stdout + result.stderr, RESUME)
         return False
@@ -229,8 +248,10 @@ def _sync_with_onto(state: SyncState) -> bool:
     for i in range(1, len(state.chain)):
         branch = state.chain[i]
         if _verify_synced(state, i) is not None:
+            heads, _ = state.view()
             state.stopped_at = branch
-            result = _rebase(rebase_args("--onto", _sha(state.parents[i]), state.fork_points[branch], branch))
+            result = _rebase(rebase_args("--onto", heads[state.parents[i]], state.fork_points[branch], branch))
+            state.forget()
             if result.returncode != 0:
                 _handle_rebase_failure(result.stdout + result.stderr, RESUME)
                 return False
@@ -349,7 +370,7 @@ def _push_branches(state: SyncState, branches: list[str]) -> bool:
 
 
 def _record_parent_heads(config: dict, state: SyncState, branches: list[str]) -> None:
-    heads = get_local_branch_heads()
+    heads, _ = state.view()
     for branch in branches:
         parent = state.parents[state.chain.index(branch)]
         if parent not in heads:
@@ -553,11 +574,15 @@ def sync(
         original_sha=original_sha,
     )
     problems: list[str] = []
+    _, before = state.view()
     for i, branch in enumerate(sync_branches, 1):
-        fork, _ = fork_point(heads[branch], heads[parents[i]], get_parent_head_config(config, branch) or "")
+        fork, _ = fork_point(
+            heads[branch], heads[parents[i]], get_parent_head_config(config, branch) or "", ancestor=before.is_ancestor,
+        )
         if not fork:
             problems.append(f"{branch} and {parents[i]} have no common history")
         state.fork_points[branch] = fork
+        state.own_commits[branch] = before.count_new(fork, heads[branch])
     locked = worktree_branches()
     for branch in sync_branches:
         if branch in locked:
