@@ -94,6 +94,6 @@ jobs:
           python-version: "3.12"
       - run: go build -o "$RUNNER_TEMP/gx-go" .
       - run: pip install -e ".[dev]"
-      - run: python -m pytest tests/test_parity.py -v
+      - run: python -m pytest tests/test_parity.py tests/test_sync_invariants.py -v
         env:
           GX_GO_BIN: ${{ runner.temp }}/gx-go
