@@ -837,6 +837,22 @@ def test_sync_after_nuking_a_squash_merged_parent(tmp_path):
         assert res.repo.subjects("main") == ["A (squashed)", "base"]
 
 
+def test_retarget_after_nuking_a_squash_merged_parent(tmp_path):
+    """B already records main as its parent; retarget must still drop A's commits."""
+    def setup(r: Repo) -> None:
+        _squash_merge_parent(r)
+        r.git("branch", "-q", "-D", "A")
+        stack = json.loads((r.work / ".git" / "gx" / "stack.json").read_text())
+        stack["branches"] = {"B": {"parent": "main", "parent_head": stack["branches"]["B"]["parent_head"]}}
+        (r.work / ".git" / "gx" / "stack.json").write_text(json.dumps(stack))
+
+    go, _ = both(tmp_path, setup, ["retarget", "B", "main"], stdin="y\n")
+    assert go.code == 0, go.out
+    assert "Nothing to do" not in go.out
+    assert go.repo.subjects("B", "main") == ["b1"]
+    assert go.repo.git("rev-parse", "B") == go.repo.git("rev-parse", "B", cwd=go.repo.origin)
+
+
 def test_nuking_an_unmerged_parent_keeps_its_commits_in_the_child(tmp_path):
     """Deleting A without merging it must not make the next sync drop A's work from B."""
     def setup(r: Repo) -> None:
@@ -849,6 +865,16 @@ def test_nuking_an_unmerged_parent_keeps_its_commits_in_the_child(tmp_path):
     assert go.code == 0, go.out
     for res in (go, py):
         assert res.repo.subjects("B", "main") == ["b1", "a1"]
+
+
+def test_retarget_with_nothing_to_do(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.stack({"A": "main"})
+
+    go, _ = both(tmp_path, setup, ["retarget", "A", "main"], stdin="y\n")
+    assert go.code == 0
+    assert "Nothing to do" in go.out
 
 
 def test_sync_dry_run_reports_the_strategy_it_will_use(tmp_path):
@@ -1061,6 +1087,77 @@ def test_sync_from_detached_head_returns_there(tmp_path):
     go, _ = both(tmp_path, setup, ["sync", "main", "A", "B"])
     assert go.code == 0, go.out
     assert go.snap["head"] == go.repo.git("rev-parse", "main")
+
+
+# ---------------------------------------------------------------------------
+# retarget
+# ---------------------------------------------------------------------------
+
+def _retarget_stack(r: Repo) -> None:
+    r.branch("A", "main", "a1")
+    r.branch("B", "A", "b1")
+    r.stack({"A": "main", "B": "A"})
+    r.push("A", "B")
+    r.git("checkout", "-q", "B")
+
+
+def test_retarget_one_argument_uses_current_branch(tmp_path):
+    go, _ = both(tmp_path, _retarget_stack, ["retarget", "main"], stdin="y\n")
+    assert go.code == 0, go.out
+    assert go.repo.subjects("B", "main") == ["b1"]
+    assert go.snap["stack"]["B"]["parent"] == "main"
+
+
+def test_retarget_refuses_dirty_tree_before_asking(tmp_path):
+    def setup(r: Repo) -> None:
+        _retarget_stack(r)
+        r.write("b1.txt", "edited\n")
+
+    go, py = both(tmp_path, setup, ["retarget", "B", "main"], stdin="y\n")
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert "Retarget B onto main?" not in res.out
+
+
+def test_retarget_refuses_tag_target(tmp_path):
+    def setup(r: Repo) -> None:
+        _retarget_stack(r)
+        r.git("tag", "v1", "main")
+
+    go, _ = both(tmp_path, setup, ["retarget", "B", "v1"], stdin="y\n")
+    assert go.code == 1
+
+
+def test_retarget_exits_1_when_push_is_rejected(tmp_path):
+    def setup(r: Repo) -> None:
+        _retarget_stack(r)
+        r.git("config", "receive.denyNonFastForwards", "true", cwd=r.origin)
+
+    go, py = both(tmp_path, setup, ["retarget", "B", "main"], stdin="y\n")
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert "failed to push" in res.out
+
+
+def test_retarget_rerun_after_finishing_a_conflicted_rebase(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.branch("B", "A")
+        r.commit("b1", "shared.txt", "from B\n")
+        r.stack({"A": "main", "B": "A"})
+        r.push("A", "B")
+        r.git("checkout", "-q", "main")
+        r.commit("m2", "shared.txt", "from main\n")
+        r.push("main")
+        r.git("checkout", "-q", "B")
+
+    go, py = both(tmp_path, setup, ["retarget", "B", "main"], stdin="y\n")
+    assert go.code == 1 and "gx retarget B main" in go.out
+    go, py = again(go, py, ["retarget", "B", "main"], stdin="y\n", before=_resolve)
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert res.repo.subjects("B", "main") == ["b1"]
+        assert res.snap["stack"]["B"]["parent"] == "main"
 
 
 # ---------------------------------------------------------------------------
