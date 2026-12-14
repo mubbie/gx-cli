@@ -68,3 +68,18 @@ def test_nuke_local_only(git_repo_with_branches):
     result = runner.invoke(app, ["nuke", "feature/auth", "--local"], input="y\n")
     assert result.exit_code == 0
     assert "Deleted" in result.output
+
+
+
+def test_nuke_orphans_exits_1_when_a_delete_fails(git_repo, monkeypatch):
+    """--orphans must report a failed delete like the Go CLI does."""
+    from gx.utils import stack as stack_mod
+
+    run_git(["branch", "stray"], git_repo)
+    run_git(["worktree", "add", "-q", str(git_repo.parent / "wt"), "stray"], git_repo)
+    monkeypatch.chdir(git_repo)
+    orphan = stack_mod.BranchNode(name="stray", is_orphan=True)
+    monkeypatch.setattr(stack_mod, "build_branch_stack", lambda: stack_mod.BranchStack(orphans=[orphan]))
+    result = runner.invoke(app, ["nuke", "--orphans", "--yes"])
+    assert result.exit_code == 1, result.output
+    assert "Failed to delete stray" in result.output

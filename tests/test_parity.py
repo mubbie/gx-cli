@@ -428,6 +428,40 @@ def test_sweep_deletes_merged(tmp_path):
     assert "refs/heads/open" in go.snap["refs"]
 
 
+def _locked_and_protected(r: Repo) -> None:
+    """A merged branch checked out in another worktree, and a remote that refuses deletions."""
+    r.branch("locked", "main")
+    r.branch("kept", "main")
+    r.push("kept")
+    r.git("checkout", "-q", "main")
+    r.git("worktree", "add", "-q", str(r.base / "wt"), "locked")
+    r.git("config", "receive.denyDeletes", "true", cwd=r.origin)
+
+
+@pytest.mark.parametrize("args", [["nuke", "locked", "--yes"], ["nuke", "kept", "--yes"], ["sweep", "--yes"]])
+def test_failed_deletions_exit_nonzero(tmp_path, args):
+    go, py = both(tmp_path, _locked_and_protected, args)
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert "Failed to delete" in res.out
+        assert "refs/heads/locked" in res.snap["refs"]
+        assert "refs/heads/kept" in res.snap["origin_refs"]
+
+
+def test_nuke_warns_about_children_before_asking(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.branch("B", "A", "b1")
+        r.stack({"A": "main", "B": "A"})
+        r.git("checkout", "-q", "main")
+
+    go, py = both(tmp_path, setup, ["nuke", "A"], stdin="n\n")
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert -1 < res.out.index("dependent branch") < res.out.index("Proceed with deletion?"), res.out
+        assert "refs/heads/A" in res.snap["refs"]
+
+
 # ---------------------------------------------------------------------------
 # undo / redo / oops
 # ---------------------------------------------------------------------------

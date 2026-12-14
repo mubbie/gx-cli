@@ -164,6 +164,10 @@ func runSweep(cmd *cobra.Command, args []string) error {
 
 	stack.CleanDeleted()
 	fmt.Println()
+	if ui.ErrorPrinted() {
+		ui.PrintWarning("Cleanup finished with errors.")
+		return nil
+	}
 	ui.PrintSuccess("Cleanup complete.")
 	return nil
 }

@@ -193,14 +193,7 @@ def nuke(
             if info.get("unmerged_commits", 0) > 0:
                 print_warning(f"You may lose {info['unmerged_commits']} commits.")
 
-    has_unmerged = any(not i["merged"] for i in infos)
-
-    if not yes or has_unmerged:
-        if not confirm_action("Proceed with deletion?"):
-            print_info("Cancelled.")
-            raise typer.Exit(0)
-
-    # Warn about stack children
+    # Warn about stack children before asking, so the answer can take them into account.
     from gx.utils.stack import get_children, get_parent, remove_branch
 
     for info in infos:
@@ -213,7 +206,15 @@ def nuke(
                 f"in your stack ({child_list}). They will be re-parented onto {new_parent}."
             )
 
+    has_unmerged = any(not i["merged"] for i in infos)
+
+    if not yes or has_unmerged:
+        if not confirm_action("Proceed with deletion?"):
+            print_info("Cancelled.")
+            raise typer.Exit(0)
+
     # Delete
+    failed = False
     for info in infos:
         name = info["name"]
         if info["local"]:
@@ -224,6 +225,7 @@ def nuke(
             except GitError as e:
                 # Keep the remote copy and the stack entry: the branch still exists.
                 print_error(f"Failed to delete local branch {name}: {e}")
+                failed = True
                 continue
 
         if not local and info["remote"]:
@@ -239,9 +241,13 @@ def nuke(
                     print_success(f"Deleted stale remote tracking ref origin/{name}")
                 else:
                     print_error(f"Failed to delete remote branch {name}: {e}")
+                    failed = True
 
         # Clean up stack config
         remove_branch(name)
+
+    if failed:
+        raise typer.Exit(1)
 
 
 def _nuke_orphans(dry_run: bool, yes: bool) -> None:
@@ -268,14 +274,17 @@ def _nuke_orphans(dry_run: bool, yes: bool) -> None:
             print_info("Cancelled.")
             return
 
+    from gx.utils.stack import remove_branch
+
+    failed = False
     for orphan in stack.orphans:
         try:
             run_git(["branch", "-D", orphan.name])
-            print_success(f"Deleted {orphan.name}")
-            try:
-                from gx.utils.stack import remove_branch
-                remove_branch(orphan.name)
-            except ImportError:
-                pass
         except GitError as e:
             print_error(f"Failed to delete {orphan.name}: {e}")
+            failed = True
+            continue
+        print_success(f"Deleted {orphan.name}")
+        remove_branch(orphan.name)
+    if failed:
+        raise typer.Exit(1)

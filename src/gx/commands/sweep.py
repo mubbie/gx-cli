@@ -9,6 +9,7 @@ from gx.utils.display import (
     console,
     print_error,
     print_success,
+    print_warning,
 )
 from gx.utils.git import (
     GitError,
@@ -172,6 +173,7 @@ def sweep(
         return
 
     # Confirm and delete
+    failed = False
     if merged:
         if yes or confirm_action("Delete merged branches?"):
             for b in merged:
@@ -180,6 +182,7 @@ def sweep(
                     print_success(f"Deleted {b['name']}")
                 except GitError as e:
                     print_error(f"Failed to delete {b['name']}: {e}")
+                    failed = True
 
     if squash_merged:
         if yes or confirm_action("Delete likely squash-merged branches?"):
@@ -189,6 +192,7 @@ def sweep(
                     print_success(f"Deleted {b['name']}")
                 except GitError as e:
                     print_error(f"Failed to delete {b['name']}: {e}")
+                    failed = True
 
     if stale_refs:
         if yes or confirm_action("Prune stale remote tracking refs?"):
@@ -197,6 +201,7 @@ def sweep(
                 print_success(f"Pruned {len(stale_refs)} stale remote tracking refs")
             except GitError as e:
                 print_error(f"Failed to prune: {e}")
+                failed = True
 
     # Clean up stack config for deleted branches
     try:
@@ -206,4 +211,7 @@ def sweep(
         pass
 
     console.print()
+    if failed:
+        print_warning("Cleanup finished with errors.")
+        raise typer.Exit(1)
     print_success("Cleanup complete.")
