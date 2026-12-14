@@ -322,6 +322,14 @@ func continueSync() error {
 		return err
 	}
 	heads := git.LocalBranchHeads()
+	// The branches finished so far sit on the root as it was; a root that
+	// moved since would need them all rebased (and pushed) again.
+	if root := state.Chain[0]; heads[root] != state.OldHeads[root] {
+		if _, ok := heads[root]; !ok {
+			return fmt.Errorf("branch %s no longer exists. Run gx sync again", root)
+		}
+		return fmt.Errorf("%s changed since the sync stopped. Run gx sync again", root)
+	}
 	for i, b := range state.Chain {
 		sha, ok := heads[b]
 		if !ok {
@@ -366,7 +374,13 @@ func syncStopped(cfg *stack.Config, state *syncState) error {
 	}
 	if len(done) > 0 {
 		recordParentHeads(cfg, state, done)
-		pushSynced(state, done)
+		var toPush []string
+		for _, b := range done {
+			if !contains(state.Pushed, b) {
+				toPush = append(toPush, b)
+			}
+		}
+		pushSynced(state, toPush)
 	}
 	if err := state.save(); err != nil {
 		ui.PrintWarning(fmt.Sprintf("Could not save the sync state (%s). Afterwards, run gx sync again.", err))
@@ -451,6 +465,7 @@ func pushSynced(state *syncState, branches []string) bool {
 	fmt.Println()
 	fmt.Println("  Pushing updated branches...")
 	ok := true
+	heads, _ := state.view()
 	results := git.ForcePushBranches("origin", branches, state.Leases)
 	for _, b := range branches {
 		if err := results[b]; err != nil {
@@ -458,7 +473,14 @@ func pushSynced(state *syncState, branches []string) bool {
 			ui.PrintWarning(fmt.Sprintf("Failed to push %s: %s", b, err))
 		} else {
 			ui.PrintSuccess(fmt.Sprintf("Pushed %s", b))
-			state.Pushed = append(state.Pushed, b)
+			if !contains(state.Pushed, b) {
+				state.Pushed = append(state.Pushed, b)
+			}
+			// Any later push of b must expect what was just pushed.
+			if state.Leases == nil {
+				state.Leases = map[string]string{}
+			}
+			state.Leases[b] = heads[b]
 		}
 	}
 	return ok

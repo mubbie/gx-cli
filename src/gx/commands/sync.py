@@ -416,12 +416,16 @@ def _push_branches(state: SyncState, branches: list[str]) -> bool:
     console.print()
     console.print("  Pushing updated branches...")
     pushed = True
+    heads, _ = state.view()
     results = force_push_branches(branches, expect=state.leases)
     for branch in branches:
         error = results.get(branch)
         if error is None:
             print_success(f"Pushed {branch}")
-            state.pushed.append(branch)
+            if branch not in state.pushed:
+                state.pushed.append(branch)
+            # Any later push of the branch must expect what was just pushed.
+            state.leases[branch] = heads[branch]
         else:
             pushed = False
             print_warning(f"Failed to push {branch}: {error}")
@@ -477,7 +481,7 @@ def _sync_stopped(config: dict, state: SyncState) -> None:
             _record_parent_heads(config, state, done)
         except (GitError, OSError) as exc:
             print_warning(f"Could not update the stack config: {exc}")
-        _push_branches(state, done)
+        _push_branches(state, [b for b in done if b not in state.pushed])
     try:
         _save_state(state)
     except (GitError, OSError) as exc:
@@ -534,6 +538,15 @@ def _continue_sync() -> None:
         raise typer.Exit(1)
     config = load_stack_config()
     heads = get_local_branch_heads()
+    # The branches finished so far sit on the root as it was; a root that
+    # moved since would need them all rebased (and pushed) again.
+    root = state.chain[0]
+    if heads.get(root) != state.old_heads.get(root):
+        if root not in heads:
+            print_error(f"Branch {root} no longer exists. Run gx sync again.")
+        else:
+            print_error(f"{root} changed since the sync stopped. Run gx sync again.")
+        raise typer.Exit(1)
     for i, branch in enumerate(state.chain):
         if branch not in heads:
             print_error(f"Branch {branch} no longer exists. Run gx sync again.")

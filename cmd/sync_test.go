@@ -241,3 +241,45 @@ func TestSyncFallsBackToOntoForEmptyBranchesAndMerges(t *testing.T) {
 		t.Fatalf("B = %q", got)
 	}
 }
+
+// gx sync --continue never checked the root: after main was amended while
+// the sync was paused, it carried on and pushed branches that no longer sat
+// on main.
+func TestSyncContinueRefusesWhenTheRootMoved(t *testing.T) {
+	work, _ := newOriginRepo(t)
+	gitT(t, work, "checkout", "--quiet", "-b", "A")
+	if err := os.WriteFile(filepath.Join(work, "cf.txt"), []byte("from A\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, work, "add", "cf.txt")
+	gitT(t, work, "commit", "--quiet", "-m", "a1")
+	gitT(t, work, "checkout", "--quiet", "-b", "B")
+	commitFile(t, work, "b.txt")
+	writeStack(t, work, map[string]string{"A": "main", "B": "A"})
+	gitT(t, work, "push", "--quiet", "origin", "A", "B")
+	gitT(t, work, "checkout", "--quiet", "main")
+	if err := os.WriteFile(filepath.Join(work, "cf.txt"), []byte("from main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, work, "add", "cf.txt")
+	gitT(t, work, "commit", "--quiet", "-m", "m2")
+	gitT(t, work, "push", "--quiet", "origin", "main")
+	gitT(t, work, "checkout", "--quiet", "A")
+
+	if err := runGx(t, work, "sync", "--no-fetch"); err == nil {
+		t.Fatal("expected a conflict")
+	}
+	if err := os.WriteFile(filepath.Join(work, "cf.txt"), []byte("resolved\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, work, "add", "cf.txt")
+	gitT(t, work, "-c", "core.editor=true", "rebase", "--continue")
+	gitT(t, work, "checkout", "--quiet", "main")
+	gitT(t, work, "commit", "--quiet", "--amend", "--allow-empty", "-m", "m2 amended")
+	gitT(t, work, "checkout", "--quiet", "A")
+
+	err := runGx(t, work, "sync", "--continue")
+	if err == nil || !strings.Contains(err.Error(), "main changed since the sync stopped") {
+		t.Fatalf("expected the moved root to be refused, got %v", err)
+	}
+}

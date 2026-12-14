@@ -102,7 +102,8 @@ class Repo:
 
     def ref(self, name: str) -> str:
         """refs/heads/<name> for a local branch (so a tag of the same name is never used), else name."""
-        return f"refs/heads/{name}" if self.git("rev-parse", "--verify", "-q", f"refs/heads/{name}", check=False) else name
+        exists = self.git("rev-parse", "--verify", "-q", f"refs/heads/{name}", check=False)
+        return f"refs/heads/{name}" if exists else name
 
     def branch(self, name: str, parent: str, *commits: str) -> None:
         self.git("checkout", "-q", "-b", name, self.ref(parent))
@@ -488,7 +489,9 @@ def test_sync_puts_branches_back_when_a_rebase_ends_up_wrong(tmp_path):
     def setup(r: Repo) -> None:
         linear_stack(r)
         hook = r.work / ".git" / "hooks" / "post-rewrite"
-        hook.write_text("#!/bin/sh\n[ -f .git/hooked ] && exit 0\ntouch .git/hooked\ngit commit -q --allow-empty -m extra\n")
+        hook.write_text(
+            "#!/bin/sh\n[ -f .git/hooked ] && exit 0\ntouch .git/hooked\ngit commit -q --allow-empty -m extra\n"
+        )
         hook.chmod(0o755)
         heads[str(r.base)] = r.git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/")
 
@@ -1288,6 +1291,84 @@ def test_sync_continue_after_conflict_keeps_siblings_apart(tmp_path):
             assert r.git("rev-parse", b) == r.git("rev-parse", b, cwd=r.origin)
         assert res.snap["head"] == "refs/heads/C"
         assert res.snap["sync_state"] is False
+
+
+def _two_conflict_stack(r: Repo) -> None:
+    r.branch("A", "main", "a1")
+    r.branch("B", "A")
+    r.commit("b1", "cf1.txt", "from B\n")
+    r.branch("C", "B")
+    r.commit("c1", "cf2.txt", "from C\n")
+    r.branch("other", "main", "o1")
+    r.stack({"A": "main", "B": "A", "C": "B", "other": "main"})
+    r.push("A", "B", "C", "other")
+    r.git("checkout", "-q", "main")
+    r.commit("m2", "cf1.txt", "from main 1\n")
+    r.commit("m3", "cf2.txt", "from main 2\n")
+    r.push("main")
+    r.git("checkout", "-q", "A")
+
+
+def test_sync_continue_does_not_push_a_finished_branch_again(tmp_path):
+    # A was pushed when the sync first stopped. Stopping again pushed it a
+    # second time with the pre-sync lease, which fails (or overwrites) once
+    # someone else has pushed to A in between.
+    def resolve_and_collaborate(r: Repo) -> None:
+        r.write("cf1.txt", "resolved B\n")
+        r.git("add", "cf1.txt")
+        r.git("-c", "core.editor=true", "rebase", "--continue")
+        other = r.base / "other"
+        r.git("clone", "-q", str(r.origin), str(other), cwd=r.base)
+        r.git("checkout", "-q", "A", cwd=other)
+        (other / "collab.txt").write_text("collab\n")
+        r.git("add", "collab.txt", cwd=other)
+        r.git("commit", "-q", "-m", "collab", cwd=other)
+        r.git("push", "-q", "origin", "A", cwd=other)
+
+    go, py = both(tmp_path, _two_conflict_stack, ["sync", "--no-fetch"])
+    for res in (go, py):
+        assert res.code != 0
+        assert res.repo.git("rev-parse", "A") == res.repo.git("rev-parse", "A", cwd=res.repo.origin)
+    go, py = again(go, py, ["sync", "--continue"], before=resolve_and_collaborate)
+    for res in (go, py):
+        r = res.repo
+        assert res.code != 0
+        assert "Pushed B" in res.out, res.out
+        assert "Pushed A" not in res.out and "push A" not in res.out, res.out
+        assert r.subjects("A", "main") == ["a1"]
+        assert "collab" in r.git("log", "--format=%s", "A", cwd=r.origin)
+
+
+def test_sync_continue_refuses_when_the_root_moved(tmp_path):
+    # The finished branches sit on the root as it was when the sync stopped.
+    def setup(r: Repo) -> None:
+        r.branch("A", "main")
+        r.commit("a1", "cf.txt", "from A\n")
+        r.branch("B", "A", "b1")
+        r.stack({"A": "main", "B": "A"})
+        r.push("A", "B")
+        r.git("checkout", "-q", "main")
+        r.commit("m2", "cf.txt", "from main\n")
+        r.push("main")
+        r.git("checkout", "-q", "A")
+
+    def resolve_and_amend_main(r: Repo) -> None:
+        r.write("cf.txt", "resolved\n")
+        r.git("add", "cf.txt")
+        r.git("-c", "core.editor=true", "rebase", "--continue")
+        r.git("checkout", "-q", "main")
+        r.write("extra.txt", "extra\n")
+        r.git("add", "extra.txt")
+        r.git("commit", "-q", "--amend", "-m", "m2-amended")
+        r.git("checkout", "-q", "A")
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch"])
+    go, py = again(go, py, ["sync", "--continue"], before=resolve_and_amend_main)
+    for res in (go, py):
+        r = res.repo
+        assert res.code != 0
+        assert "main changed since the sync stopped" in res.out, res.out
+        assert r.git("rev-parse", "B", cwd=r.origin) == r.git("rev-parse", "refs/remotes/origin/B")
 
 
 def test_sync_rerun_after_conflict_also_works(tmp_path):
