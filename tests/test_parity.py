@@ -146,7 +146,8 @@ class Repo:
                 k: {"parent": v.get("parent"), "parent_head": v.get("parent_head")}
                 for k, v in data.get("branches", {}).items()
             }
-        snap["sync_state"] = (gitdir / "gx" / "sync_state.json").exists()
+        state = gitdir / "gx" / "sync_state.json"
+        snap["sync_state"] = json.loads(state.read_text()) if state.exists() else None
         hist = gitdir / "gx" / "undo_history.json"
         if hist.exists():
             entries = json.loads(hist.read_text()).get("entries", [])
@@ -1351,7 +1352,7 @@ def test_sync_continue_after_conflict_keeps_siblings_apart(tmp_path):
         for b in ("A", "B", "C"):
             assert r.git("rev-parse", b) == r.git("rev-parse", b, cwd=r.origin)
         assert res.snap["head"] == "refs/heads/C"
-        assert res.snap["sync_state"] is False
+        assert res.snap["sync_state"] is None
 
 
 def _two_conflict_stack(r: Repo) -> None:

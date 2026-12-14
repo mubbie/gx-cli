@@ -110,6 +110,10 @@ def _save_state(state: SyncState) -> None:
     path = _state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {f.name: getattr(state, f.name) for f in fields(state) if f.name != "failed" and not f.name.startswith("_")}
+    # Written the same way as the Go version: these two are left out when empty.
+    for name in ("stopped_at", "pushed"):
+        if not data[name]:
+            del data[name]
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     os.replace(tmp, path)
