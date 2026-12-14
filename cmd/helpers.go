@@ -53,7 +53,7 @@ func warnIfDirty() {
 
 // switchTo checks out a branch and prints the result.
 func switchTo(target string) error {
-	if _, err := git.Run("checkout", target); err != nil {
+	if err := git.Checkout(target); err != nil {
 		ui.PrintError("Failed to switch: " + err.Error())
 		return err
 	}
