@@ -180,4 +180,3 @@ func pickBranch(branches []branchInfo) string {
 		query = strings.ToLower(choice)
 	}
 }
-

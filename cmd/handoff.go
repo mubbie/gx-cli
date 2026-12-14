@@ -172,4 +172,3 @@ func formatHandoffMD(branch, base string, commits []handoffCommit, stat string, 
 	}
 	return b.String()
 }
-

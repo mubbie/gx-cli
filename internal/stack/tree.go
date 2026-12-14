@@ -169,4 +169,3 @@ func BuildTree() *BranchStack {
 		Orphans:    orphans,
 	}
 }
-
