@@ -183,6 +183,84 @@ def get_stash_count(cwd: str | None = None) -> int:
     return len(output.splitlines())
 
 
+def checkout_branch(name: str, cwd: str | None = None) -> None:
+    """Switch to a branch.
+
+    The trailing "--" makes git treat name as a revision only: without it, a
+    name that is not a branch but matches a file or directory would silently
+    overwrite uncommitted changes to that path.
+    """
+    run_git(["checkout", name, "--"], cwd=cwd)
+
+
+def get_local_branch_heads(cwd: str | None = None) -> dict[str, str]:
+    """Every local branch and the SHA it points at, from one for-each-ref call."""
+    output = run_git(["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/"], cwd=cwd, check=False)
+    heads: dict[str, str] = {}
+    for line in output.splitlines():
+        sha, _, ref = line.partition(" ")
+        if ref.startswith("refs/heads/"):
+            heads[ref[len("refs/heads/"):]] = sha
+    return heads
+
+
+def local_branch_exists(name: str, cwd: str | None = None) -> bool:
+    """True if refs/heads/<name> exists (no globbing, tags or remote refs)."""
+    return bool(run_git(["rev-parse", "--verify", "--quiet", f"refs/heads/{name}"], cwd=cwd, check=False))
+
+
+def force_push_args() -> list[str]:
+    """The safest force-push flags this git supports.
+
+    --force-with-lease alone is defeated by a background fetch (an IDE's
+    auto-fetch moves the remote-tracking ref the lease is checked against);
+    --force-if-includes also requires that the remote tip was once part of
+    the local branch, so commits pushed by someone else are never dropped.
+    """
+    if get_git_version()[:2] >= (2, 30):
+        return ["--force-with-lease", "--force-if-includes"]
+    return ["--force-with-lease"]
+
+
+def parse_push_porcelain(output: str) -> dict[str, str | None]:
+    """Map each remote ref in `git push --porcelain` output to None or an error."""
+    results: dict[str, str | None] = {}
+    for line in output.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3 or len(parts[0]) != 1:
+            continue
+        refs = parts[1].split(":", 1)
+        if len(refs) != 2:
+            continue
+        results[refs[1]] = parts[2].strip() if parts[0] == "!" else None
+    return results
+
+
+def force_push_branches(branches: list[str], remote: str = "origin", cwd: str | None = None) -> dict[str, str | None]:
+    """Push local branches to the same names on remote in one git push.
+
+    Returns branch -> None on success or an error message.
+    """
+    if not branches:
+        return {}
+    args = ["push", "--porcelain", *force_push_args(), remote]
+    args += [f"refs/heads/{b}:refs/heads/{b}" for b in branches]
+    result = subprocess.run(
+        ["git"] + args, capture_output=True, text=True, cwd=cwd, encoding="utf-8", errors="replace",
+    )
+    output = (result.stdout + "\n" + result.stderr).strip()
+    seen = parse_push_porcelain(output)
+    failure = result.stderr.strip() or f"git push exited with code {result.returncode}"
+    out: dict[str, str | None] = {}
+    for b in branches:
+        ref = f"refs/heads/{b}"
+        if ref in seen:
+            out[b] = seen[ref]
+        else:
+            out[b] = failure if result.returncode != 0 else None
+    return out
+
+
 def branch_exists(name: str, remote: bool = False, cwd: str | None = None) -> bool:
     if remote:
         result = run_git(["branch", "-r", "--list", f"origin/{name}"], cwd=cwd, check=False)

@@ -41,6 +41,13 @@ func runSync(cmd *cobra.Command, args []string) error {
 	var chain []string
 	if stackFlag || len(args) == 0 {
 		chain = autoDetectChain(cfg)
+		if len(chain) == 0 {
+			if stackFlag {
+				ui.PrintInfo("No stack detected for the current branch.")
+				return nil
+			}
+			return fmt.Errorf("no branches specified. Use --stack or provide branch names")
+		}
 	} else {
 		chain = stack.TopoSortWith(cfg, args)
 	}
@@ -52,6 +59,18 @@ func runSync(cmd *cobra.Command, args []string) error {
 
 	root := chain[0]
 	syncBranches := chain[1:]
+	parents := chainParents(cfg, chain)
+
+	heads := git.LocalBranchHeads()
+	for _, b := range chain {
+		if _, ok := heads[b]; !ok {
+			ui.PrintError(fmt.Sprintf("Branch '%s' does not exist.", b))
+			if b == root {
+				fmt.Println("  Its stacked branches need a new parent. Run: gx retarget <branch> <new-parent>")
+			}
+			return fmt.Errorf("cannot sync a stack with a missing branch")
+		}
+	}
 
 	fmt.Println()
 	fmt.Printf("%s %s\n\n", ui.BoldStyle.Render("Syncing stack:"), strings.Join(chain, " -> "))
@@ -68,8 +87,11 @@ func runSync(cmd *cobra.Command, args []string) error {
 			fmt.Sprintf("Would sync stack: %s", strings.Join(chain, " -> ")),
 			"",
 			fmt.Sprintf("Git %d.%d detected, will use %s strategy", major, minor, strategy),
-			fmt.Sprintf("Push %s with --force-with-lease", strings.Join(syncBranches, ", ")),
 		}
+		for i, b := range syncBranches {
+			actions = append(actions, fmt.Sprintf("Rebase %s onto %s", b, parents[i+1]))
+		}
+		actions = append(actions, fmt.Sprintf("Push %s with %s", strings.Join(syncBranches, ", "), strings.Join(git.ForcePushArgs(), " ")))
 		// Dry run never touches the network: compare against the last-known remote ref.
 		if st := git.CheckUpstream(root, false); st.Behind > 0 {
 			actions = append(actions, "", fmt.Sprintf("Would abort: %s is %d commit%s behind %s", root, st.Behind, ui.Plural(st.Behind), st.Ref))
@@ -108,7 +130,7 @@ func runSync(cmd *cobra.Command, args []string) error {
 			ui.PrintInfo("Using --onto fallback (Git < 2.38).")
 		}
 		// else: already printed "Stack has siblings" message
-		success = syncOnto(chain)
+		success = syncOnto(chain, parents, heads)
 	}
 
 	if !success {
@@ -116,10 +138,11 @@ func runSync(cmd *cobra.Command, args []string) error {
 	}
 	var syncErr error
 	// Update parent heads (batch: load once, update all, save once)
+	heads = git.LocalBranchHeads()
 	for i, branch := range syncBranches {
-		parentRef, err := git.Run("rev-parse", chain[i])
-		if err != nil {
-			syncErr = err
+		parentRef, ok := heads[parents[i+1]]
+		if !ok {
+			syncErr = fmt.Errorf("branch %s disappeared during sync", parents[i+1])
 			break
 		}
 		if meta, ok := cfg.Branches[branch]; ok {
@@ -135,8 +158,9 @@ func runSync(cmd *cobra.Command, args []string) error {
 	if syncErr == nil {
 		fmt.Println()
 		fmt.Println("  Pushing updated branches...")
+		results := git.ForcePushBranches("origin", syncBranches)
 		for _, branch := range syncBranches {
-			if _, err := git.Run("push", "--force-with-lease", "origin", branch); err != nil {
+			if err := results[branch]; err != nil {
 				syncErr = fmt.Errorf("one or more branches failed to push")
 				ui.PrintWarning(fmt.Sprintf("Failed to push %s: %s", branch, err))
 			} else {
@@ -146,7 +170,7 @@ func runSync(cmd *cobra.Command, args []string) error {
 	}
 
 	if original != "" {
-		if _, err := git.Run("checkout", original); err != nil {
+		if err := git.Checkout(original); err != nil {
 			return fmt.Errorf("failed to restore %s: %w", original, err)
 		}
 	}
@@ -180,7 +204,7 @@ func syncUpdateRefs(chain []string, root string) bool {
 	tip := chain[len(chain)-1]
 	fmt.Printf("  Rebasing stack onto %s (using --update-refs)...\n", root)
 
-	if _, err := git.Run("checkout", tip); err != nil {
+	if err := git.Checkout(tip); err != nil {
 		ui.PrintError(fmt.Sprintf("Failed to checkout %s: %s", tip, err))
 		return false
 	}
@@ -197,22 +221,17 @@ func syncUpdateRefs(chain []string, root string) bool {
 	return true
 }
 
-func syncOnto(chain []string) bool {
+// syncOnto rebases each branch onto its own parent (parents[i] for chain[i]),
+// so siblings in a branching stack stay siblings.
+func syncOnto(chain, parents []string, preRebaseSHA map[string]string) bool {
 	fmt.Println("  Rebasing stack (using --onto fallback)...")
 
-	// Capture all pre-rebase SHAs so --onto has correct old bases
-	preRebaseSHA := make(map[string]string, len(chain))
-	for _, b := range chain {
-		sha, _ := git.Run("rev-parse", b)
-		preRebaseSHA[b] = sha
-	}
-
 	for i := 1; i < len(chain); i++ {
-		parent := chain[i-1]
+		parent := parents[i]
 		branch := chain[i]
 
 		var err error
-		if i == 1 {
+		if parent == chain[0] {
 			_, err = git.RunCombined("rebase", parent, branch)
 		} else {
 			newParentSHA, _ := git.Run("rev-parse", parent)
@@ -228,14 +247,45 @@ func syncOnto(chain []string) bool {
 	return true
 }
 
+// chainParents returns, for each position in a topologically sorted chain,
+// the branch it should be rebased onto: its recorded stack parent when that
+// parent is earlier in the chain, otherwise the previous branch (for chains
+// given on the command line without stack metadata). parents[0] is "".
+func chainParents(cfg *stack.Config, chain []string) []string {
+	parents := make([]string, len(chain))
+	pos := make(map[string]int, len(chain))
+	for i, b := range chain {
+		if i > 0 {
+			parents[i] = chain[i-1]
+			if p := cfg.ParentOf(b); p != "" {
+				if j, ok := pos[p]; ok && j < i {
+					parents[i] = p
+				}
+			}
+		}
+		pos[b] = i
+	}
+	return parents
+}
+
 func autoDetectChain(cfg *stack.Config) []string {
 	current, err := git.CurrentBranch()
 	if err != nil {
 		return nil
 	}
-	chainUp := cfg.StackChainOf(current)
-	descendants := cfg.DescendantsOf(current)
-	return append(chainUp, descendants...)
+	chain := cfg.StackChainOf(current)
+	inChain := make(map[string]bool, len(chain))
+	for _, b := range chain {
+		inChain[b] = true
+	}
+	// A cycle in the metadata could list an ancestor again as a descendant.
+	for _, b := range cfg.DescendantsOf(current) {
+		if !inChain[b] {
+			inChain[b] = true
+			chain = append(chain, b)
+		}
+	}
+	return chain
 }
 
 // isLinearChain returns true if each branch in chain[1:] has exactly one child

@@ -20,44 +20,51 @@ from gx.utils.display import (
 from gx.utils.git import (
     GitError,
     check_upstream,
+    checkout_branch,
     ensure_git_repo,
+    force_push_args,
+    force_push_branches,
     get_current_branch,
     get_git_version,
+    get_local_branch_heads,
     is_clean_working_tree,
     run_git,
     supports_update_refs,
 )
-from gx.utils.stack import get_descendants, get_stack_chain, topo_sort, update_parent_head
+from gx.utils.stack import (
+    get_children_config,
+    get_descendants,
+    get_parent_config,
+    get_stack_chain,
+    load_stack_config,
+    save_stack_config,
+    topo_sort,
+)
+
+
+def _rebase(args: list[str]) -> subprocess.CompletedProcess:
+    # No timeout: killing a rebase half-way leaves the repo mid-operation.
+    return subprocess.run(
+        ["git", "rebase", *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
 
 
 def _sync_with_update_refs(chain: list[str]) -> bool:
-    """Sync using --update-refs (Git 2.38+). Returns True on success."""
+    """Sync a linear chain using --update-refs (Git 2.38+). Returns True on success."""
     root = chain[0]
     tip = chain[-1]
 
     console.print(f"  Rebasing stack onto {root} (using --update-refs)...")
 
     try:
-        run_git(["checkout", tip])
+        checkout_branch(tip)
     except GitError as e:
         print_error(f"Failed to checkout {tip}: {e}")
         return False
 
-    try:
-        # Use longer timeout for rebase
-        result = subprocess.run(
-            ["git", "rebase", "--update-refs", root],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-        )
-        if result.returncode != 0:
-            _handle_rebase_failure(result.stderr, chain)
-            return False
-    except subprocess.TimeoutExpired:
-        print_error("Rebase timed out.")
+    result = _rebase(["--update-refs", root])
+    if result.returncode != 0:
+        _handle_rebase_failure(result.stderr, chain)
         return False
 
     for branch in chain[1:]:
@@ -66,65 +73,61 @@ def _sync_with_update_refs(chain: list[str]) -> bool:
     return True
 
 
-def _sync_with_onto(chain: list[str]) -> bool:
-    """Sync using --onto iteration (Git < 2.38 fallback). Returns True on success."""
+def _sync_with_onto(chain: list[str], parents: list[str], pre_rebase_sha: dict[str, str]) -> bool:
+    """Rebase each branch onto its own parent (parents[i] for chain[i]). Returns True on success.
+
+    pre_rebase_sha holds every branch's SHA from before any rebasing began.
+    """
     console.print("  Rebasing stack (using --onto fallback)...")
 
-    # Capture all pre-rebase SHAs before any rebasing begins
-    pre_rebase_sha: dict[str, str] = {}
-    for b in chain:
-        try:
-            pre_rebase_sha[b] = run_git(["rev-parse", b])
-        except GitError:
-            pre_rebase_sha[b] = ""
-
     for i in range(1, len(chain)):
-        parent = chain[i - 1]
+        parent = parents[i]
         branch = chain[i]
 
-        if i == 1:
-            # First branch: simple rebase
-            try:
-                result = subprocess.run(
-                    ["git", "rebase", parent, branch],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=120,
-                )
-                if result.returncode != 0:
-                    _handle_rebase_failure(result.stderr, chain[i:])
-                    return False
-            except subprocess.TimeoutExpired:
-                print_error(f"Rebase of {branch} timed out.")
-                return False
+        if parent == chain[0]:
+            result = _rebase([parent, branch])
         else:
-            # Subsequent branches: use --onto with pre-rebase SHA as old base
+            # Use --onto with the parent's pre-rebase SHA as the old base
             try:
                 new_parent_sha = run_git(["rev-parse", parent])
             except GitError as e:
                 print_error(f"Failed to get SHA for {parent}: {e}")
                 return False
+            result = _rebase(["--onto", new_parent_sha, pre_rebase_sha[parent], branch])
 
-            try:
-                result = subprocess.run(
-                    ["git", "rebase", "--onto", new_parent_sha, pre_rebase_sha[parent], branch],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=120,
-                )
-                if result.returncode != 0:
-                    _handle_rebase_failure(result.stderr, chain[i:])
-                    return False
-            except subprocess.TimeoutExpired:
-                print_error(f"Rebase of {branch} timed out.")
-                return False
+        if result.returncode != 0:
+            _handle_rebase_failure(result.stderr, chain[i:])
+            return False
 
         print_success(f"Rebased {branch}")
 
+    return True
+
+
+def _chain_parents(config: dict, chain: list[str]) -> list[str]:
+    """For each branch in a topologically sorted chain, the branch to rebase it onto.
+
+    That is its recorded stack parent when the parent is earlier in the
+    chain, otherwise the previous branch (for chains given on the command
+    line without stack metadata). The root's entry is "".
+    """
+    parents = [""] * len(chain)
+    pos: dict[str, int] = {}
+    for i, branch in enumerate(chain):
+        if i > 0:
+            parents[i] = chain[i - 1]
+            recorded = get_parent_config(config, branch)
+            if recorded is not None and pos.get(recorded, i) < i:
+                parents[i] = recorded
+        pos[branch] = i
+    return parents
+
+
+def _is_linear_chain(config: dict, chain: list[str]) -> bool:
+    """True if every branch but the tip has exactly one child: the next branch."""
+    for i in range(len(chain) - 1):
+        if get_children_config(config, chain[i]) != [chain[i + 1]]:
+            return False
     return True
 
 
@@ -180,17 +183,18 @@ def _root_is_fresh(root: str, fetch: bool) -> bool:
 
 
 def _push_branches(branches: list[str]) -> bool:
-    """Push branches with --force-with-lease."""
+    """Push all branches in one git push, with --force-with-lease (and --force-if-includes)."""
     console.print()
     console.print("  Pushing updated branches...")
     pushed = True
+    results = force_push_branches(branches)
     for branch in branches:
-        try:
-            run_git(["push", "--force-with-lease", "origin", branch])
+        error = results.get(branch)
+        if error is None:
             print_success(f"Pushed {branch}")
-        except GitError as e:
+        else:
             pushed = False
-            print_warning(f"Failed to push {branch}: {e}")
+            print_warning(f"Failed to push {branch}: {error}")
     return pushed
 
 
@@ -237,6 +241,16 @@ def sync(
 
     root = chain[0]
     sync_branches = chain[1:]
+    config = load_stack_config()
+    parents = _chain_parents(config, chain)
+
+    heads = get_local_branch_heads()
+    for branch in chain:
+        if branch not in heads:
+            print_error(f"Branch '{branch}' does not exist.")
+            if branch == root:
+                console.print("  Its stacked branches need a new parent. Run: gx retarget <branch> <new-parent>")
+            raise typer.Exit(1)
 
     console.print()
     console.print(f"[bold]Syncing stack:[/bold] {' -> '.join(chain)}")
@@ -252,15 +266,10 @@ def sync(
             "",
             f"Git {major}.{minor} detected, will use {strategy} strategy",
         ]
-        if use_update_refs:
-            actions.append(f"Step 1: Checkout {chain[-1]} (tip of stack)")
-            actions.append(f"Step 2: Run: git rebase --update-refs {root}")
-        else:
-            for i, branch in enumerate(sync_branches, 1):
-                parent = chain[i - 1]
-                actions.append(f"Step {i}: Rebase {branch} onto {parent}")
+        for i, branch in enumerate(sync_branches, 1):
+            actions.append(f"Rebase {branch} onto {parents[i]}")
         actions.append(
-            f"Push {', '.join(sync_branches)} with --force-with-lease"
+            f"Push {', '.join(sync_branches)} with {' '.join(force_push_args())}"
         )
         # Dry run never touches the network: compare against the last-known remote ref.
         status = check_upstream(root, fetch=False)
@@ -288,22 +297,30 @@ def sync(
             print_info("Cancelled.")
             raise typer.Exit(0)
 
+    # --update-refs only handles a linear chain; siblings each need their own rebase.
+    if use_update_refs and not _is_linear_chain(config, chain):
+        print_info("Stack has siblings. Falling back to --onto iteration.")
+        use_update_refs = False
+    elif not use_update_refs:
+        print_info("Git < 2.38 detected. Using --onto fallback.")
+
     # Execute sync
     if use_update_refs:
         success = _sync_with_update_refs(chain)
     else:
-        print_info("Git < 2.38 detected. Using --onto fallback.")
-        success = _sync_with_onto(chain)
+        success = _sync_with_onto(chain, parents, heads)
 
     if not success:
         raise typer.Exit(1)
 
     try:
-        # Update parent_head for each synced branch
-        for i, branch in enumerate(sync_branches):
-            parent = chain[i]
-            new_head = run_git(["rev-parse", parent])
-            update_parent_head(branch, new_head)
+        # Update parent_head for each synced branch (one load, one save)
+        config = load_stack_config()
+        heads = get_local_branch_heads()
+        for i, branch in enumerate(sync_branches, 1):
+            if branch in config["branches"]:
+                config["branches"][branch]["parent_head"] = heads[parents[i]]
+        save_stack_config(config)
         if not _push_branches(sync_branches):
             raise typer.Exit(1)
     except (GitError, OSError) as exc:
@@ -312,7 +329,7 @@ def sync(
     finally:
         if original_branch:
             try:
-                run_git(["checkout", original_branch])
+                checkout_branch(original_branch)
             except GitError as exc:
                 print_error(f"Failed to restore {original_branch}: {exc}")
                 raise typer.Exit(1) from exc
@@ -327,11 +344,12 @@ def _auto_detect_chain() -> list[str]:
     except GitError:
         return []
 
-    # Walk up to find the root
-    chain_up = get_stack_chain(current)
-
-    # Walk down to find descendants
-    descendants = get_descendants(current)
-
-    # Combine: chain_up already includes current, descendants are below
-    return chain_up + descendants
+    # Walk up to find the root (chain includes current), then down to descendants.
+    # A cycle in the metadata could list an ancestor again as a descendant.
+    chain = get_stack_chain(current)
+    seen = set(chain)
+    for branch in get_descendants(current):
+        if branch not in seen:
+            seen.add(branch)
+            chain.append(branch)
+    return chain

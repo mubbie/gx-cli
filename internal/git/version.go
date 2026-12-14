@@ -40,3 +40,9 @@ func SupportsUpdateRefs() bool {
 	major, minor, _ := Version()
 	return major > 2 || (major == 2 && minor >= 38)
 }
+
+// SupportsForceIfIncludes returns true if git >= 2.30.
+func SupportsForceIfIncludes() bool {
+	major, minor, _ := Version()
+	return major > 2 || (major == 2 && minor >= 30)
+}
