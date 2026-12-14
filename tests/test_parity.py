@@ -874,6 +874,23 @@ def test_nuke_option_like_name_is_not_passed_to_git(tmp_path):
     assert go.code != 0
 
 
+def test_nuke_refuses_the_trunk_when_a_tag_is_named_main(tmp_path):
+    # Go detected the head branch as "main" from the tag, so in a master-trunk
+    # repo it no longer protected master and deleted it.
+    def setup(r: Repo) -> None:
+        r.git("branch", "-m", "main", "master")
+        r.git("tag", "main", "refs/heads/master")
+        r.branch("feat", "master", "f1")
+        r.stack({"feat": "master"})
+
+    go, py = both(tmp_path, setup, ["nuke", "master", "--yes"], stdin="y\n", with_origin=False)
+    for res in (go, py):
+        assert res.code != 0
+        assert res.repo.git("rev-parse", "--verify", "-q", "refs/heads/master", check=False)
+    go, py = both(tmp_path / "dry", setup, ["nuke", "main", "--dry-run"], with_origin=False)
+    assert "No branches matching" in go.out
+
+
 def test_nuke_never_deletes_a_remote_tag(tmp_path):
     # `git push origin --delete v1.0` deletes refs/tags/v1.0 when the remote
     # branch is gone, so nuke deleted the release tag on origin.

@@ -44,7 +44,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 	}
 
 	if trunk != "" {
-		if !git.BranchExists(trunk) {
+		if !git.LocalBranchExists(trunk) {
 			ui.PrintError(fmt.Sprintf("Branch '%s' does not exist.", trunk))
 			return nil
 		}

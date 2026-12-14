@@ -144,13 +144,13 @@ func detectHeadBranch() string {
 	if out != "" {
 		// Output is e.g. "refs/remotes/origin/main"
 		name := strings.TrimPrefix(out, "refs/remotes/origin/")
-		if name != "" && BranchExists(name) {
+		if name != "" && LocalBranchExists(name) {
 			return name
 		}
 	}
 
 	for _, name := range []string{"main", "master", "develop"} {
-		if BranchExists(name) {
+		if LocalBranchExists(name) {
 			return name
 		}
 	}
@@ -210,8 +210,9 @@ func CommonDir() (string, error) {
 	return filepath.Clean(out), nil
 }
 
-// BranchExists checks if a local branch exists.
-func BranchExists(name string) bool {
+// RefExists reports whether name resolves to a commit: a branch, a tag, a
+// remote-tracking ref or a SHA. Use LocalBranchExists for branches.
+func RefExists(name string) bool {
 	_, err := Run("rev-parse", "--verify", name)
 	return err == nil
 }

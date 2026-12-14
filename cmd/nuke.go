@@ -71,7 +71,7 @@ func runNuke(cmd *cobra.Command, args []string) error {
 	if dryRun {
 		var actions []string
 		for _, b := range branches {
-			local := git.BranchExists(b)
+			local := git.LocalBranchExists(b)
 			remote := git.RemoteBranchExists(b)
 			actions = append(actions, fmt.Sprintf("  %s  Local: %v  Remote: %v  Merged: %v", ui.BranchStyle.Render(b), local, remote, mergedSet[b]))
 		}

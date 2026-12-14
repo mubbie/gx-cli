@@ -46,7 +46,7 @@ func runConflicts(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	if !git.BranchExists(target) {
+	if !git.RefExists(target) {
 		ui.PrintError(fmt.Sprintf("Branch '%s' does not exist.", target))
 		return nil
 	}

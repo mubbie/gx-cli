@@ -70,14 +70,33 @@ func TestCurrentBranch(t *testing.T) {
 	}
 }
 
-func TestBranchExists(t *testing.T) {
+func TestRefExists(t *testing.T) {
 	dir := setupTestRepo(t)
 	chdir(t, dir)
-	if !BranchExists("main") {
+	if !RefExists("main") {
 		t.Error("main should exist")
 	}
-	if BranchExists("nonexistent") {
+	if RefExists("nonexistent") {
 		t.Error("nonexistent should not exist")
+	}
+}
+
+// In a master-trunk repo with a tag named main, the head branch was detected
+// as "main" (the tag), so gx nuke master no longer counted master as the
+// trunk and deleted it.
+func TestHeadBranchIgnoresTags(t *testing.T) {
+	dir := setupTestRepo(t)
+	chdir(t, dir)
+	for _, args := range [][]string{{"branch", "-m", "main", "master"}, {"tag", "main"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	if got := detectHeadBranch(); got != "master" {
+		t.Fatalf("detectHeadBranch() = %q, want master", got)
+	}
+	if LocalBranchExists("main") {
+		t.Fatal("LocalBranchExists matched the tag main")
 	}
 }
 

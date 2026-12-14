@@ -49,7 +49,7 @@ func runHandoff(cmd *cobra.Command, args []string) error {
 	isStacked := false
 	var base string
 	if against != "" {
-		if !git.BranchExists(against) {
+		if !git.LocalBranchExists(against) {
 			ui.PrintError(fmt.Sprintf("Branch '%s' does not exist.", against))
 			return nil
 		}
