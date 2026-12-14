@@ -1532,6 +1532,103 @@ def test_sync_continue_refuses_when_the_root_moved(tmp_path):
         assert r.git("rev-parse", "B", cwd=r.origin) == r.git("rev-parse", "refs/remotes/origin/B")
 
 
+def _stopped_on_a(r: Repo) -> None:
+    """main -> A -> B, synced branch by branch (marker points into A); A conflicts with main."""
+    r.branch("A", "main")
+    r.commit("a1", "cf.txt", "from A\n")
+    r.git("branch", "marker")
+    r.branch("B", "A", "b1")
+    r.stack({"A": "main", "B": "A"})
+    r.push("A", "B")
+    r.git("checkout", "-q", "main")
+    r.commit("m2", "cf.txt", "from main\n")
+    r.push("main")
+    r.git("checkout", "-q", "A")
+
+
+def _resolve_and_commit_more(r: Repo) -> None:
+    r.write("cf.txt", "resolved\n")
+    r.git("add", "cf.txt")
+    r.git("-c", "core.editor=true", "rebase", "--continue")
+    r.commit("a2-after-stop")
+
+
+def test_sync_continue_keeps_the_resolution_and_later_commits(tmp_path):
+    # The resolved A had one more commit than before the sync, so --continue
+    # rebased it again, failed its check and reset A to its pre-sync commit:
+    # the resolution and the new commit were gone.
+    go, py = both(tmp_path, _stopped_on_a, ["sync", "--no-fetch"])
+    go, py = again(go, py, ["sync", "--continue"], before=_resolve_and_commit_more)
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert r.subjects("A", "main") == ["a2-after-stop", "a1"], res.out
+        assert r.git("show", "A:cf.txt") == "resolved"
+        assert r.subjects("B", "main") == ["b1", "a2-after-stop", "a1"], res.out
+        for b in ("A", "B"):
+            assert r.git("rev-parse", b) == r.git("rev-parse", b, cwd=r.origin)
+        assert res.snap["sync_state"] is None
+
+
+def test_sync_continue_refuses_a_stopped_branch_changed_another_way(tmp_path):
+    # The rebase was aborted and A got a new commit: the saved plan no longer
+    # describes A, and nothing may be rebased, reset or pushed.
+    def abort_and_commit(r: Repo) -> None:
+        r.git("rebase", "--abort")
+        r.commit("a2-after-abort")
+
+    go, py = both(tmp_path, _stopped_on_a, ["sync", "--no-fetch"])
+    go, py = again(go, py, ["sync", "--continue"], before=abort_and_commit)
+    for res in (go, py):
+        r = res.repo
+        assert res.code != 0, res.out
+        assert "A changed since the sync stopped" in res.out, res.out
+        assert r.subjects("A", "main~1") == ["a2-after-abort", "a1"]
+        assert r.git("rev-parse", "A", cwd=r.origin) == r.git("rev-parse", "A~1")
+        assert res.snap["sync_state"] is not None
+
+
+def test_sync_continue_dry_run_changes_nothing(tmp_path):
+    def resolve(r: Repo) -> None:
+        r.write("cf.txt", "resolved\n")
+        r.git("add", "cf.txt")
+        r.git("-c", "core.editor=true", "rebase", "--continue")
+
+    go, py = both(tmp_path, _stopped_on_a, ["sync", "--no-fetch"])
+    for res in (go, py):
+        resolve(res.repo)
+    snaps = {res.repo.work: res.repo.snapshot() for res in (go, py)}
+    go, py = again(go, py, ["sync", "--continue", "--dry-run"])
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert "DRY RUN" in res.out and "Rebase B onto A" in res.out, res.out
+        assert "Push A, B with" in res.out, res.out
+        assert res.snap == snaps[res.repo.work], res.out
+    # The real --continue still works afterwards.
+    go, py = again(go, py, ["sync", "--continue"])
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert res.snap["sync_state"] is None
+
+
+@pytest.mark.parametrize("drop", ["old_heads", "fork_points"])
+def test_sync_continue_refuses_incomplete_state(tmp_path, drop):
+    # Python crashed with a KeyError when old_heads lacked a branch.
+    def damage(r: Repo) -> None:
+        r.git("rebase", "--abort")
+        path = r.work / ".git" / "gx" / "sync_state.json"
+        data = json.loads(path.read_text())
+        del data[drop]["B"]
+        path.write_text(json.dumps(data))
+
+    go, py = both(tmp_path, _stopped_on_a, ["sync", "--no-fetch"])
+    go, py = again(go, py, ["sync", "--continue"], before=damage)
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert "can't read" in res.out and "Traceback" not in res.out, res.out
+        assert res.snap["in_progress"] == []
+
+
 def test_sync_rerun_after_conflict_also_works(tmp_path):
     go, py = both(tmp_path, _conflicting_sibling_stack, ["sync", "main", "A", "B", "C"])
     go, py = again(go, py, ["sync", "--no-fetch", "main", "A", "B", "C"],

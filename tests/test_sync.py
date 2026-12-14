@@ -183,3 +183,48 @@ def test_verify_synced_rejects_an_unknown_commit_count():
     state._heads = {"main": "m", "A": "a"}
     state._graph = Graph()  # type: ignore[assignment]
     assert _verify_synced(state, 1) is not None
+
+
+def test_restore_old_heads_keeps_work_made_after_the_sync_started(tmp_path, monkeypatch):
+    """A failed sync only puts back branches still where this run's rebase left them.
+
+    It used to reset every rewritten branch, including one the user had
+    changed since (a resolved conflict plus a new commit), losing that work.
+    """
+    from gx.commands.sync import SyncState, _restore_old_heads
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return run_git(list(args), cwd=repo).stdout.strip()
+
+    def commit(name):
+        (repo / name).write_text(name)
+        git("add", name)
+        git("commit", "-q", "-m", name)
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Test User")
+    git("config", "user.email", "test@example.com")
+    commit("base.txt")
+    git("checkout", "-q", "-b", "A")
+    commit("a.txt")
+    git("checkout", "-q", "-b", "B")
+    commit("b.txt")
+    old_a, old_b = git("rev-parse", "A"), git("rev-parse", "B")
+    commit("b2.txt")  # as if this run of sync had rewritten B
+    git("checkout", "-q", "A")
+    commit("a2.txt")  # the user's own work on A
+    new_a = git("rev-parse", "A")
+    git("checkout", "-q", "main")
+
+    monkeypatch.chdir(repo)
+    state = SyncState(
+        chain=["main", "A", "B"], parents=["", "main", "A"],
+        old_heads={"main": git("rev-parse", "main"), "A": old_a, "B": old_b},
+    )
+    state.note_rewritten(["B"])
+    assert _restore_old_heads(state) == (["B"], ["A"], [])
+    assert git("rev-parse", "A") == new_a
+    assert git("rev-parse", "B") == old_b

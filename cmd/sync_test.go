@@ -301,3 +301,45 @@ func TestIsLinearChainLooksOnlyAtTheChain(t *testing.T) {
 	}
 }
 
+// A failed sync put every rewritten branch back to its pre-sync commit, even
+// one the user had changed since (a resolved conflict plus a new commit), and
+// that work was lost. Only branches still where this run left them move back.
+func TestRestoreOldHeadsKeepsWorkMadeAfterTheSyncStarted(t *testing.T) {
+	work := t.TempDir()
+	gitT(t, work, "init", "--quiet", "-b", "main")
+	gitT(t, work, "config", "user.name", "Test User")
+	gitT(t, work, "config", "user.email", "test@example.com")
+	commitFile(t, work, "base.txt")
+	gitT(t, work, "checkout", "--quiet", "-b", "A")
+	commitFile(t, work, "a.txt")
+	gitT(t, work, "checkout", "--quiet", "-b", "B")
+	commitFile(t, work, "b.txt")
+	oldA, oldB := gitT(t, work, "rev-parse", "A"), gitT(t, work, "rev-parse", "B")
+	commitFile(t, work, "b2.txt") // as if this run of sync had rewritten B
+	gitT(t, work, "checkout", "--quiet", "A")
+	commitFile(t, work, "a2.txt") // the user's own work on A
+	newA := gitT(t, work, "rev-parse", "A")
+	gitT(t, work, "checkout", "--quiet", "main")
+
+	orig, _ := os.Getwd()
+	if err := os.Chdir(work); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(orig)
+	state := &syncState{
+		Chain:    []string{"main", "A", "B"},
+		Parents:  []string{"", "main", "A"},
+		OldHeads: map[string]string{"main": gitT(t, work, "rev-parse", "main"), "A": oldA, "B": oldB},
+	}
+	state.noteRewritten("B")
+	restored, kept, left := restoreOldHeads(state)
+	if strings.Join(restored, ",") != "B" || strings.Join(kept, ",") != "A" || len(left) != 0 {
+		t.Fatalf("restored=%v kept=%v left=%v, want [B] [A] []", restored, kept, left)
+	}
+	if got := gitT(t, work, "rev-parse", "A"); got != newA {
+		t.Fatalf("A was moved to %s; the user's commit %s is gone", got, newA)
+	}
+	if got := gitT(t, work, "rev-parse", "B"); got != oldB {
+		t.Fatalf("B = %s, want its pre-sync %s", got, oldB)
+	}
+}

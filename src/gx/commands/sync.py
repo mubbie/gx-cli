@@ -84,6 +84,10 @@ class SyncState:
     # Set when a rebase finished but left a branch somewhere unexpected;
     # nothing more may be pushed then. Not saved.
     failed: bool = False
+    # The commit each branch was left on by a rebase this process ran. A
+    # failed sync only puts back branches still there, so work the user did
+    # after the sync started is never thrown away. Not saved.
+    _rewritten: dict[str, str] = field(default_factory=dict, repr=False)
     # The branch heads and the commit graph of the chain as they are now;
     # forget() drops them after anything is rebased. Not saved.
     _heads: dict[str, str] | None = field(default=None, repr=False)
@@ -100,6 +104,16 @@ class SyncState:
     def forget(self) -> None:
         self._heads = None
         self._graph = None
+
+    def note_rewritten(self, branches: list[str]) -> None:
+        """Record where the rebase just run left the given branches."""
+        heads, _ = self.view()
+        for branch in branches:
+            self._rewritten[branch] = heads.get(branch, "")
+
+    def complete(self) -> bool:
+        """True if there is a pre-sync head for every chain branch and a fork point for every rebased one."""
+        return all(b in self.old_heads for b in self.chain) and all(b in self.fork_points for b in self.chain[1:])
 
 
 def _state_path() -> Path:
@@ -139,7 +153,7 @@ def _load_state() -> SyncState | None:
         )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise GitError(f"can't read {path}; delete it and run gx sync again") from exc
-    if len(state.chain) < 2 or len(state.parents) != len(state.chain):
+    if len(state.chain) < 2 or len(state.parents) != len(state.chain) or not state.complete():
         raise GitError(f"can't read {path}; delete it and run gx sync again")
     return state
 
@@ -188,15 +202,22 @@ def _report_unexpected(state: SyncState, problem: str) -> None:
     print_error(f"Sync stopped: {problem}. Nothing more was pushed.")
     _clear_state()
     state.failed = True
-    restored, left = _restore_old_heads(state)
+    restored, kept, left = _restore_old_heads(state)
     state.forget()
     if restored:
         was = "it was" if len(restored) == 1 else "they were"
         console.print(f"  Put {', '.join(restored)} back where {was} before the sync.", markup=False, highlight=False)
+    if kept:
+        is_are = "it is" if len(kept) == 1 else "they are"
+        console.print(
+            f"  Left {', '.join(kept)} as {is_are}: changed outside this run of gx sync.",
+            markup=False, highlight=False,
+        )
     if left:
         console.print("  These branches could not be put back; to do it by hand:")
         for branch in left:
-            console.print(f"    git branch -f {branch} {state.old_heads[branch]}", markup=False, highlight=False)
+            old = state.old_heads.get(branch, "")
+            console.print(f"    git branch -f {branch} {old}", markup=False, highlight=False)
         console.print("  (use git reset --keep <commit> for the branch you are on)")
     try:
         _restore_original(state)
@@ -204,25 +225,31 @@ def _report_unexpected(state: SyncState, problem: str) -> None:
         pass
 
 
-def _restore_old_heads(state: SyncState) -> tuple[list[str], list[str]]:
-    """Move each chain branch the sync rewrote but didn't push back to its pre-sync commit.
+def _restore_old_heads(state: SyncState) -> tuple[list[str], list[str], list[str]]:
+    """Move each chain branch this run of the sync rewrote but didn't push back to its pre-sync commit.
 
-    Each move is a compare-and-swap against the commit the branch is on now,
-    so nothing changed by someone else is overwritten. Returns the branches
-    moved and those that couldn't be.
+    A branch is only moved while it is still where this run's rebase left it,
+    so commits made after the sync started (like a resolved conflict) are
+    never thrown away; those branches are returned as kept. Each move is a
+    compare-and-swap against the commit the branch is on now. Returns the
+    branches moved, kept and those that couldn't be moved.
     """
     if rebase_in_progress():
-        return [], list(state.chain[1:])
+        return [], [], list(state.chain[1:])
     heads = get_local_branch_heads()
     try:
         current = get_current_branch()
     except GitError:
         current = ""
     restored: list[str] = []
+    kept: list[str] = []
     left: list[str] = []
     for branch in state.chain[1:]:
-        old, now = state.old_heads[branch], heads.get(branch, "")
+        old, now = state.old_heads.get(branch, ""), heads.get(branch, "")
         if now == old or branch in state.pushed:
+            continue
+        if now and now != state._rewritten.get(branch):
+            kept.append(branch)
             continue
         try:
             if not now:
@@ -234,7 +261,7 @@ def _restore_old_heads(state: SyncState) -> tuple[list[str], list[str]]:
             restored.append(branch)
         except GitError:
             left.append(branch)
-    return restored, left
+    return restored, kept, left
 
 
 def _update_refs_blocker(state: SyncState, heads: dict[str, str]) -> str:
@@ -297,6 +324,7 @@ def _sync_with_update_refs(state: SyncState) -> bool:
         _handle_rebase_failure(result.stdout + result.stderr, RESUME)
         return False
     state.stopped_at = ""
+    state.note_rewritten(chain[1:])
     for i in range(1, len(chain)):
         problem = _verify_synced(state, i)
         if problem:
@@ -320,6 +348,7 @@ def _sync_with_onto(state: SyncState) -> bool:
                 _handle_rebase_failure(result.stdout + result.stderr, RESUME)
                 return False
             state.stopped_at = ""
+            state.note_rewritten([branch])
             problem = _verify_synced(state, i)
             if problem:
                 _report_unexpected(state, problem)
@@ -525,8 +554,50 @@ def _finish_sync(config: dict, state: SyncState) -> None:
     print_success(f"Stack sync complete. {len(branches)} branches updated.")
 
 
-def _continue_sync() -> None:
-    """Resume a sync that stopped on a conflict, once that rebase is finished (or aborted)."""
+def _accept_resolved(state: SyncState, i: int) -> str | None:
+    """Take the stopped branch chain[i] as the user left it after finishing its rebase.
+
+    It must contain its parent's current tip, and every commit on top of that
+    counts as its own, including ones added since. Returns the problem, or None.
+    """
+    branch, parent = state.chain[i], state.parents[i]
+    heads, graph = state.view()
+    if not graph.is_ancestor(heads.get(parent, ""), heads.get(branch, "")):
+        return f"{branch} changed since the sync stopped and does not contain {parent}. Run gx sync again."
+    n = graph.count_new(heads[parent], heads[branch])
+    if n > state.own_commits.get(branch, 0):
+        state.own_commits[branch] = n
+    return None
+
+
+def _continue_plan(state: SyncState) -> list[str]:
+    """What gx sync --continue would do, for --dry-run.
+
+    Every branch that isn't on its parent's tip or whose parent is rebased is
+    rebased, then every branch not pushed yet is pushed.
+    """
+    actions = [f"Would continue sync: {' -> '.join(state.chain)}", ""]
+    moved: set[str] = set()
+    push: list[str] = []
+    for i in range(1, len(state.chain)):
+        branch, parent = state.chain[i], state.parents[i]
+        if parent in moved or _verify_synced(state, i) is not None:
+            moved.add(branch)
+            actions.append(f"Rebase {branch} onto {parent}")
+        if branch not in state.pushed:
+            push.append(branch)
+    if not moved:
+        actions.append("Every branch already sits on its parent")
+    if push:
+        actions.append(f"Push {', '.join(push)} with {' '.join(force_push_args())}")
+    return actions
+
+
+def _continue_sync(dry_run: bool = False) -> None:
+    """Resume a sync that stopped on a conflict, once that rebase is finished (or aborted).
+
+    With dry_run it only shows what it would do.
+    """
     try:
         state = _load_state()
     except GitError as exc:
@@ -559,12 +630,25 @@ def _continue_sync() -> None:
         if branch not in heads:
             print_error(f"Branch {branch} no longer exists. Run gx sync again.")
             raise typer.Exit(1)
+        if i == 0 or heads[branch] == state.old_heads.get(branch):
+            continue
+        if branch == state.stopped_at:
+            # The user finished the stopped rebase, maybe adding commits of
+            # their own: that is the branch's new content. One that doesn't
+            # contain its parent was changed some other way.
+            problem = _accept_resolved(state, i)
+            if problem:
+                print_error(problem)
+                raise typer.Exit(1)
+            continue
         # A branch that is neither finished nor where the sync left it was
         # changed since; the saved plan no longer describes it.
-        if (i > 0 and branch != state.stopped_at and heads[branch] != state.old_heads[branch]
-                and _verify_synced(state, i) is not None):
+        if _verify_synced(state, i) is not None:
             print_error(f"{branch} changed since the sync stopped. Run gx sync again.")
             raise typer.Exit(1)
+    if dry_run:
+        print_dry_run(_continue_plan(state))
+        return
     console.print()
     console.print(f"[bold]Continuing sync:[/bold] {' -> '.join(state.chain)}")
     console.print()
@@ -592,7 +676,7 @@ def sync(
         raise typer.Exit(1)
 
     if resume:
-        _continue_sync()
+        _continue_sync(dry_run=dry_run)
         return
 
     try:
