@@ -203,7 +203,12 @@ def check_upstream(branch: str, fetch: bool = True, cwd: str | None = None) -> d
 
 
 def is_clean_working_tree(cwd: str | None = None) -> bool:
-    output = run_git(["status", "--porcelain"], cwd=cwd)
+    """True if the working tree has no uncommitted changes.
+
+    Untracked files count whatever status.showUntrackedFiles says: one in the
+    way of a checkout would stop a sync half-way.
+    """
+    output = run_git(["status", "--porcelain", "--untracked-files=normal"], cwd=cwd)
     return len(output) == 0
 
 

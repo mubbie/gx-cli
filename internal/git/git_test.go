@@ -305,3 +305,19 @@ func TestRefsNamedLikeOptions(t *testing.T) {
 		t.Errorf(`UpstreamRef("-feat") = %q, %q`, full, short)
 	}
 }
+
+// With status.showUntrackedFiles=no, a sync started with an untracked file
+// in the way of the checkout it needs, failed half-way.
+func TestIsCleanCountsUntrackedFilesWhateverTheConfigSays(t *testing.T) {
+	dir := setupTestRepo(t)
+	chdir(t, dir)
+	if out, err := exec.Command("git", "-C", dir, "config", "status.showUntrackedFiles", "no").CombinedOutput(); err != nil {
+		t.Fatalf("git config: %s\n%s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "untracked.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if IsClean() {
+		t.Error("an untracked file was not counted")
+	}
+}

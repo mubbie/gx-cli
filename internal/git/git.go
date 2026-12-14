@@ -234,8 +234,10 @@ func RemoteBranchExists(name string) bool {
 }
 
 // IsClean returns true if the working tree has no uncommitted changes.
+// Untracked files count whatever status.showUntrackedFiles says: one in the
+// way of a checkout would stop a sync half-way.
 func IsClean() bool {
-	out := RunUnchecked("status", "--porcelain")
+	out := RunUnchecked("status", "--porcelain", "--untracked-files=normal")
 	return out == ""
 }
 
