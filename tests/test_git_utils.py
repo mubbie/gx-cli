@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import subprocess
 
+import pytest
+
 from gx.utils import git as gitmod
 
 
@@ -32,6 +34,29 @@ def test_head_branch_uses_local_origin_head_without_network(git_repo, monkeypatc
 
 def test_head_branch_falls_back_to_common_names(git_repo):
     assert gitmod.get_head_branch(cwd=str(git_repo)) == "main"
+
+
+@pytest.mark.parametrize("name", ["main", "-root"])
+def test_check_upstream_fetches_the_branch_not_a_tag(tmp_path, name):
+    """A remote tag named like the root, or a root named like an option, left origin/<root> stale."""
+    seed = tmp_path / "seed"
+    _git(["init", "-q", "-b", "main", str(seed)], tmp_path)
+    _git(["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "base"], seed)
+    _git(["update-ref", f"refs/heads/{name}", "HEAD"], seed)
+    bare = tmp_path / "origin.git"
+    _git(["clone", "-q", "--bare", str(seed), str(bare)], tmp_path)
+    local, other = tmp_path / "local", tmp_path / "other"
+    for d in (local, other):
+        _git(["clone", "-q", str(bare), str(d)], tmp_path)
+    _git(["config", f"branch.{name}.remote", "origin"], local)
+    _git(["config", f"branch.{name}.merge", f"refs/heads/{name}"], local)
+    _git(["update-ref", f"refs/heads/{name}", f"refs/remotes/origin/{name}"], local)
+    _git(["push", "-q", "origin", f"refs/remotes/origin/{name}:refs/tags/{name}"], other)
+    _git(["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "up"], other)
+    _git(["push", "-q", "origin", f"HEAD:refs/heads/{name}"], other)
+
+    status = gitmod.check_upstream(name, fetch=True, cwd=str(local))
+    assert status == {"ref": f"origin/{name}", "behind": 1, "fetch_error": ""}
 
 
 def test_check_upstream_without_remote(git_repo):

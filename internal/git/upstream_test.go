@@ -65,6 +65,38 @@ func TestCheckUpstreamDetectsStaleBranchAfterFetch(t *testing.T) {
 	}
 }
 
+// A tag on the remote named like the root made `git fetch origin main` fetch
+// the tag into FETCH_HEAD only, leaving origin/main stale, and a root named
+// "-root" was read as an option; either way sync went on with the stale root.
+func TestCheckUpstreamFetchesTheBranchNotATag(t *testing.T) {
+	for _, name := range []string{"main", "-root"} {
+		t.Run(name, func(t *testing.T) {
+			local, other := setupClonePair(t)
+			if name != "main" {
+				for _, d := range []string{other, local} {
+					gitIn(t, d, "update-ref", "refs/heads/"+name, "HEAD")
+					gitIn(t, d, "push", "--quiet", "origin", "refs/heads/"+name+":refs/heads/"+name)
+					gitIn(t, d, "config", "branch."+name+".remote", "origin")
+					gitIn(t, d, "config", "branch."+name+".merge", "refs/heads/"+name)
+				}
+				gitIn(t, local, "fetch", "--quiet", "origin")
+			}
+			gitIn(t, other, "push", "--quiet", "origin", "HEAD:refs/tags/"+name)
+			gitIn(t, other, "commit", "--quiet", "--allow-empty", "-m", "upstream")
+			gitIn(t, other, "push", "--quiet", "origin", "HEAD:refs/heads/"+name)
+			chdir(t, local)
+
+			st := CheckUpstream(name, true)
+			if st.FetchErr != nil {
+				t.Fatalf("unexpected fetch error: %v", st.FetchErr)
+			}
+			if st.Behind != 1 {
+				t.Fatalf("expected 1 behind origin/%s, got %+v", name, st)
+			}
+		})
+	}
+}
+
 func TestCheckUpstreamUpToDate(t *testing.T) {
 	local, _ := setupClonePair(t)
 	chdir(t, local)

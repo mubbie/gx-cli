@@ -350,21 +350,25 @@ func BranchUpstream(branch string) (remote, remoteBranch string, ok bool) {
 }
 
 // CheckUpstream reports whether the local branch is behind its remote
-// counterpart. When fetch is true it first runs `git fetch <remote> <branch>`
-// so the comparison uses the remote's current state rather than a stale
-// remote-tracking ref.
+// counterpart. When fetch is true it first fetches the remote branch into its
+// remote-tracking ref, so the comparison uses the remote's current state
+// rather than a stale remote-tracking ref.
 func CheckUpstream(branch string, fetch bool) UpstreamStatus {
 	var st UpstreamStatus
 	remote, remoteBranch, ok := BranchUpstream(branch)
 	if !ok {
 		return st
 	}
+	ref := "refs/remotes/" + remote + "/" + remoteBranch
 	if fetch {
-		if _, err := Run("fetch", "--quiet", remote, remoteBranch); err != nil {
+		// A full refspec: with a bare name git would fetch a tag of the same
+		// name instead, into FETCH_HEAD only, and a name like "-x" would be
+		// read as an option.
+		args := append([]string{"fetch", "--quiet"}, NotAnOption(remote)...)
+		if _, err := Run(append(args, "+refs/heads/"+remoteBranch+":"+ref)...); err != nil {
 			st.FetchErr = err
 		}
 	}
-	ref := "refs/remotes/" + remote + "/" + remoteBranch
 	if _, err := Run("rev-parse", "--verify", "--quiet", ref); err != nil {
 		return st
 	}

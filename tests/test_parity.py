@@ -311,6 +311,23 @@ def test_sync_refuses_stale_root(tmp_path):
     assert go.code != 0
 
 
+def test_sync_refuses_stale_root_with_a_tag_of_the_same_name(tmp_path):
+    # `git fetch origin main` fetched the remote's tag "main" instead of the
+    # branch, so origin/main stayed stale and sync rebased onto the old main.
+    def setup(r: Repo) -> None:
+        linear_stack(r)
+        other = r.base / "other"
+        r.git("clone", "-q", str(r.origin), str(other), cwd=r.base)
+        r.git("push", "-q", "origin", "HEAD:refs/tags/main", cwd=other)
+        r.git("commit", "-q", "--allow-empty", "-m", "upstream", cwd=other)
+        r.git("push", "-q", "origin", "HEAD:refs/heads/main", cwd=other)
+
+    go, py = both(tmp_path, setup, ["sync"])
+    for res in (go, py):
+        assert res.code != 0, res.out
+        assert "behind origin/main" in res.out, res.out
+
+
 def test_sync_refuses_dirty_tree(tmp_path):
     def setup(r: Repo) -> None:
         linear_stack(r)

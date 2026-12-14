@@ -185,12 +185,15 @@ def check_upstream(branch: str, fetch: bool = True, cwd: str | None = None) -> d
     if upstream is None:
         return status
     remote, remote_branch = upstream
+    ref = f"refs/remotes/{remote}/{remote_branch}"
     if fetch:
+        # A full refspec: with a bare name git would fetch a tag of the same
+        # name instead, into FETCH_HEAD only, and a name like "-x" would be
+        # read as an option.
         try:
-            run_git(["fetch", "--quiet", remote, remote_branch], cwd=cwd)
+            run_git(["fetch", "--quiet", *not_an_option(remote), f"+refs/heads/{remote_branch}:{ref}"], cwd=cwd)
         except GitError as e:
             status["fetch_error"] = str(e)
-    ref = f"refs/remotes/{remote}/{remote_branch}"
     if not run_git(["rev-parse", "--verify", "--quiet", ref], cwd=cwd, check=False):
         return status
     status["ref"] = f"{remote}/{remote_branch}"
