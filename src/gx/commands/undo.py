@@ -27,6 +27,7 @@ from gx.utils.git import (
     get_git_dir,
     get_last_commit,
     run_git,
+    run_git_process,
     time_ago,
 )
 
@@ -67,6 +68,7 @@ def _add_history_entry(
     pre_ref: str,
     post_ref: str,
     index_tree: str = "",
+    branch: str = "",
 ) -> None:
     entries = _load_history()
     entry = {
@@ -78,6 +80,9 @@ def _add_history_entry(
         "pre_state_ref": pre_ref,
         "post_state_ref": post_ref,
         "undone": False,
+        # The ref HEAD pointed at, so redo never moves a different branch
+        # that happens to point at the same commit.
+        "branch": branch,
     }
     if index_tree:
         entry["index_tree"] = index_tree
@@ -93,6 +98,33 @@ def _state(type_: str, description: str, action_msg: str, args: list[str], shown
         "args": args,
         "action_msg": action_msg,
     }
+
+
+UNMERGED_INDEX = (
+    "the index has unresolved conflicts (for example from `git stash pop`). "
+    "Resolve them with git add, or discard them with git restore, then run gx undo again"
+)
+
+
+class _UnmergedIndex(Exception):
+    """The index holds conflicts outside a merge, rebase or cherry-pick.
+
+    Those entries are not staged changes: resetting them would throw away the
+    conflict, and the index can't be saved for redo.
+    """
+
+
+def _head_ref() -> str:
+    """refs/heads/<branch>, or "HEAD" when detached."""
+    return run_git(["symbolic-ref", "-q", "HEAD"], check=False) or "HEAD"
+
+
+def _describe_ref(ref: str) -> str:
+    return "a detached HEAD" if ref == "HEAD" else ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+
+
+def _head_sha() -> str:
+    return run_git(["rev-parse", "--verify", "-q", "HEAD"], check=False)
 
 
 def _detect_state() -> dict | None:
@@ -119,11 +151,14 @@ def _detect_state() -> dict | None:
                       "Abort the cherry-pick. Returns to pre-cherry-pick state.", ["cherry-pick", "--abort"])
 
     # Priority 3: Staged files
+    if run_git(["ls-files", "--unmerged"], check=False):
+        raise _UnmergedIndex(UNMERGED_INDEX)
     staged = run_git(["diff", "--cached", "--name-only"])
     if staged:
         count = len(staged.splitlines())
+        # No "HEAD" argument, so this also works before the first commit.
         return _state("stage", f"{count} staged file{'s' if count != 1 else ''}",
-                      "Unstage all files. Changes stay in your working tree.", ["reset", "-q", "HEAD"])
+                      "Unstage all files. Changes stay in your working tree.", ["reset", "-q"])
 
     # Priority 4: the newest reflog entry of the current branch (of HEAD when
     # detached). Only that entry describes the commit HEAD points at now:
@@ -182,7 +217,11 @@ def undo(
         _show_history()
         return
 
-    state = _detect_state()
+    try:
+        state = _detect_state()
+    except _UnmergedIndex as e:
+        print_error(f"Can't undo: {e}.")
+        raise typer.Exit(1)
     if state is None:
         print_info("Nothing to undo.")
         raise typer.Exit(0)
@@ -205,15 +244,18 @@ def undo(
         raise typer.Exit(0)
 
     # Capture pre-state
-    try:
-        pre_ref = run_git(["rev-parse", "HEAD"])
-    except GitError:
-        pre_ref = ""
+    pre_ref = _head_sha()
 
     index_tree = ""
     if state["type"] == "stage":
-        # Remember the exact index so redo can restore it.
-        index_tree = run_git(["write-tree"], check=False)
+        # Remember the exact index so redo can restore it. Without it a redo
+        # could only guess, so don't unstage anything.
+        try:
+            index_tree = run_git(["write-tree"])
+        except GitError as e:
+            print_error(f"Can't record the staged files, so nothing was unstaged: {e}")
+            raise typer.Exit(1)
+    branch_ref = _head_ref()
 
     # Execute the undo
     try:
@@ -223,10 +265,7 @@ def undo(
         raise typer.Exit(1)
 
     # Capture post-state
-    try:
-        post_ref = run_git(["rev-parse", "HEAD"])
-    except GitError:
-        post_ref = ""
+    post_ref = _head_sha()
 
     # Record history
     _add_history_entry(
@@ -236,6 +275,7 @@ def undo(
         pre_ref=pre_ref,
         post_ref=post_ref,
         index_tree=index_tree,
+        branch=branch_ref,
     )
 
     console.print()
@@ -282,28 +322,53 @@ def redo() -> None:
         print_info("Nothing to redo.")
         raise typer.Exit(0)
 
-    # Validate state
-    try:
-        current_head = run_git(["rev-parse", "HEAD"])
-    except GitError:
-        current_head = ""
-
-    if current_head and last_undo.get("post_state_ref") and current_head != last_undo["post_state_ref"]:
-        print_error("Cannot redo. Repo state has changed since last undo.")
-        console.print(f"  Expected HEAD at {last_undo['post_state_ref'][:7]}, but found {current_head[:7]}.")
-        console.print("  You may have run other git commands since the undo.")
-        print_info("Use `gx undo --history` to review past actions.")
-        raise typer.Exit(1)
-
     action_type = last_undo.get("action_detected", "")
     if action_type in ("merge_conflict", "rebase", "cherry_pick"):
         print_info("An aborted merge, rebase or cherry-pick can't be redone. Start it again with git.")
         raise typer.Exit(0)
 
+    recorded_ref = last_undo.get("branch", "")
+    if not recorded_ref:
+        print_error("Cannot redo. This undo was recorded by an older gx that did not note the branch.")
+        print_info("Use `gx undo --history` to review past actions.")
+        raise typer.Exit(1)
+    current_ref = _head_ref()
+    if current_ref != recorded_ref:
+        print_error(
+            f"Cannot redo. The undo was made on {_describe_ref(recorded_ref)}, "
+            f"but you are on {_describe_ref(current_ref)}."
+        )
+        console.print(f"  Switch back to {_describe_ref(recorded_ref)} first.")
+        raise typer.Exit(1)
+
+    current_head = _head_sha()
+    post_ref = last_undo.get("post_state_ref", "")
+    if current_head != post_ref:
+        print_error("Cannot redo. Repo state has changed since last undo.")
+        console.print(f"  Expected HEAD at {post_ref[:7]}, but found {current_head[:7]}.")
+        console.print("  You may have run other git commands since the undo.")
+        print_info("Use `gx undo --history` to review past actions.")
+        raise typer.Exit(1)
+
     pre_ref = last_undo.get("pre_state_ref", "")
-    if not pre_ref:
+    if action_type == "stage":
+        tree = last_undo.get("index_tree", "")
+        if not tree:
+            print_error("Cannot redo. The staged files were not recorded.")
+            raise typer.Exit(1)
+        # read-tree replaces the whole index: refuse if anything was staged
+        # since the undo, rather than silently unstage it.
+        if run_git_process(["diff", "--cached", "--quiet"]).returncode != 0:
+            print_error("Cannot redo. Files have been staged since the undo; redo would replace them.")
+            raise typer.Exit(1)
+        args = ["read-tree", tree]
+    elif not pre_ref:
         print_error("Cannot redo. No pre-state reference found.")
         raise typer.Exit(1)
+    elif action_type == "merge_commit":
+        args = ["reset", "--keep", pre_ref]
+    else:
+        args = ["reset", "--soft", pre_ref]
 
     console.print()
     console.print(f"[bold]Redoing:[/bold] {last_undo['description']}")
@@ -314,14 +379,7 @@ def redo() -> None:
 
     # None of these touch uncommitted changes in the working tree: --soft
     # leaves it alone, --keep refuses instead of overwriting local edits, and
-    # read-tree only replaces the index.
-    if action_type == "stage":
-        tree = last_undo.get("index_tree", "")
-        args = ["read-tree", tree] if tree else ["add", "-A"]
-    elif action_type == "merge_commit":
-        args = ["reset", "--keep", pre_ref]
-    else:
-        args = ["reset", "--soft", pre_ref]
+    # read-tree only replaces the index (checked above to hold nothing new).
     try:
         run_git(args)
     except GitError as e:

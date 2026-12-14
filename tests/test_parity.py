@@ -517,6 +517,81 @@ def test_undo_amended_merge_restores_the_merge(tmp_path):
     assert len(r.git("rev-list", "--parents", "-n", "1", "HEAD").split()) == 3
 
 
+def test_redo_refuses_a_different_branch(tmp_path):
+    """Two branches at the same commit: redo must not move the other one."""
+    def setup(r: Repo) -> None:
+        r.commit("c2")
+
+    go, py = both(tmp_path, setup, ["undo"], stdin="y\n")
+    for res, impl in ((go, "go"), (py, "py")):
+        res.repo.git("stash", "-q")
+        res.repo.git("checkout", "-q", "-b", "other")
+        before = res.repo.git("rev-parse", "other")
+        redo = run_gx(impl, res.repo, ["redo"], stdin="y\n")
+        assert redo.code != 0, redo.out
+        assert "you are on other" in redo.out
+        assert res.repo.git("rev-parse", "other") == before
+    assert go.repo.snapshot() == py.repo.snapshot()
+
+
+def test_redo_without_recorded_index_refuses(tmp_path):
+    """Redo used to fall back to `git add -A`, staging files never staged."""
+    def setup(r: Repo) -> None:
+        r.write("staged.txt", "s\n")
+        r.git("add", "staged.txt")
+
+    go, py = both(tmp_path, setup, ["undo"], stdin="y\n")
+    for res, impl in ((go, "go"), (py, "py")):
+        hist = res.repo.work / ".git" / "gx" / "undo_history.json"
+        data = json.loads(hist.read_text())
+        assert data["entries"][-1].pop("index_tree")
+        hist.write_text(json.dumps(data))
+        res.repo.write("untracked.txt", "u\n")
+        redo = run_gx(impl, res.repo, ["redo"], stdin="y\n")
+        assert redo.code != 0, redo.out
+        assert redo.snap["status"].splitlines() == ["?? staged.txt", "?? untracked.txt"]
+
+
+def test_redo_refuses_to_replace_newly_staged_files(tmp_path):
+    def setup(r: Repo) -> None:
+        r.write("staged.txt", "s\n")
+        r.git("add", "staged.txt")
+
+    go, py = both(tmp_path, setup, ["undo"], stdin="y\n")
+    for res, impl in ((go, "go"), (py, "py")):
+        res.repo.write("later.txt", "l\n")
+        res.repo.git("add", "later.txt")
+        redo = run_gx(impl, res.repo, ["redo"], stdin="y\n")
+        assert redo.code != 0, redo.out
+        assert redo.snap["status"].splitlines() == ["A  later.txt", "?? staged.txt"]
+
+
+def test_undo_refuses_unmerged_index(tmp_path):
+    """A conflicted stash pop is not "staged files": unstaging would drop the conflict."""
+    def setup(r: Repo) -> None:
+        r.write("README.md", "stashed\n")
+        r.git("stash", "-q")
+        r.commit("change", "README.md", "committed\n")
+        r.git("stash", "pop", check=False)
+
+    go, _ = both(tmp_path, setup, ["undo"], stdin="y\n")
+    assert go.code != 0
+    assert go.snap["status"] == "UU README.md"
+
+
+def test_undo_and_redo_on_unborn_branch(tmp_path):
+    def setup(r: Repo) -> None:
+        r.git("checkout", "-q", "--orphan", "fresh")
+
+    go, py = both(tmp_path, setup, ["undo"], stdin="y\n")
+    assert go.code == 0, go.out
+    assert go.snap["status"] == "?? README.md"
+    for res, impl in ((go, "go"), (py, "py")):
+        redo = run_gx(impl, res.repo, ["redo"], stdin="y\n")
+        assert redo.code == 0, redo.out
+        assert redo.snap["status"] == "A  README.md"
+
+
 def test_undo_merge_conflict(tmp_path):
     def setup(r: Repo) -> None:
         r.branch("side", "main")

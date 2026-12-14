@@ -328,3 +328,50 @@ def test_undo_amended_merge_restores_the_merge(repo):
     assert result.exit_code == 0, result.output
     assert git(repo, "rev-parse", "HEAD") == merge
 
+
+def test_redo_refuses_a_different_branch(repo):
+    commit(repo, "c2.txt")
+    assert runner.invoke(app, ["undo"], input="y\n").exit_code == 0
+    git(repo, "stash", "-q")
+    git(repo, "checkout", "-q", "-b", "other")
+    before = git(repo, "rev-parse", "other")
+    result = runner.invoke(app, ["redo"], input="y\n")
+    assert result.exit_code == 1, result.output
+    assert git(repo, "rev-parse", "other") == before
+
+
+def test_redo_without_recorded_index_refuses(repo):
+    (repo / "staged.txt").write_text("s\n")
+    git(repo, "add", "staged.txt")
+    assert runner.invoke(app, ["undo"], input="y\n").exit_code == 0
+    hist = repo / ".git" / "gx" / "undo_history.json"
+    data = json.loads(hist.read_text())
+    del data["entries"][-1]["index_tree"]
+    hist.write_text(json.dumps(data))
+    (repo / "untracked.txt").write_text("u\n")
+    result = runner.invoke(app, ["redo"], input="y\n")
+    assert result.exit_code == 1, result.output
+    assert git(repo, "status", "--porcelain").splitlines() == ["?? staged.txt", "?? untracked.txt"]
+
+
+def test_undo_refuses_unmerged_index(repo):
+    (repo / "README.md").write_text("stashed\n")
+    git(repo, "stash", "-q")
+    commit(repo, "README.md", "committed\n")
+    assert subprocess.run(["git", "stash", "pop"], cwd=repo, capture_output=True).returncode != 0
+    result = runner.invoke(app, ["undo"], input="y\n")
+    assert result.exit_code == 1, result.output
+    assert "unresolved conflicts" in result.output
+    assert git(repo, "status", "--porcelain") == "UU README.md"
+
+
+def test_undo_and_redo_staged_files_before_first_commit(tmp_path, monkeypatch):
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "a.txt").write_text("a\n")
+    git(tmp_path, "add", "a.txt")
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["undo"], input="y\n").exit_code == 0
+    assert git(tmp_path, "status", "--porcelain") == "?? a.txt"
+    result = runner.invoke(app, ["redo"], input="y\n")
+    assert result.exit_code == 0, result.output
+    assert git(tmp_path, "status", "--porcelain") == "A  a.txt"

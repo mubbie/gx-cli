@@ -52,31 +52,42 @@ func newUndoState(typ, desc, actionMsg string, args ...string) *undoState {
 	return &undoState{Type: typ, Desc: desc, Command: "git " + strings.Join(args, " "), Args: args, ActionMsg: actionMsg}
 }
 
-func detectUndoState() *undoState {
+// errUnmergedIndex is returned when the index holds unresolved conflicts
+// outside a merge, rebase or cherry-pick (a conflicted `git stash pop`, say).
+// Those entries are not staged changes: resetting them would throw away the
+// conflict, and the index can't be saved for redo.
+var errUnmergedIndex = fmt.Errorf("the index has unresolved conflicts (for example from `git stash pop`). " +
+	"Resolve them with git add, or discard them with git restore, then run gx undo again")
+
+func detectUndoState() (*undoState, error) {
 	gitDir, err := git.GitDir()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 
 	// Priority 1: Merge conflict
 	if git.FileExists(filepath.Join(gitDir, git.MergeHeadPath)) {
-		return newUndoState(undoMergeConflict, "merge conflict in progress", "Abort the merge. Returns to pre-merge state.", "merge", "--abort")
+		return newUndoState(undoMergeConflict, "merge conflict in progress", "Abort the merge. Returns to pre-merge state.", "merge", "--abort"), nil
 	}
 
 	// Priority 2: Rebase
 	if git.DirExists(filepath.Join(gitDir, git.RebaseMergePath)) || git.DirExists(filepath.Join(gitDir, git.RebaseApplyPath)) {
-		return newUndoState(undoRebase, "rebase in progress", "Abort the rebase. Returns to pre-rebase state.", "rebase", "--abort")
+		return newUndoState(undoRebase, "rebase in progress", "Abort the rebase. Returns to pre-rebase state.", "rebase", "--abort"), nil
 	}
 
 	if git.FileExists(filepath.Join(gitDir, git.CherryPickHeadPath)) {
-		return newUndoState(undoCherryPick, "cherry-pick in progress", "Abort the cherry-pick. Returns to pre-cherry-pick state.", "cherry-pick", "--abort")
+		return newUndoState(undoCherryPick, "cherry-pick in progress", "Abort the cherry-pick. Returns to pre-cherry-pick state.", "cherry-pick", "--abort"), nil
 	}
 
 	// Priority 3: Staged files
+	if git.RunUnchecked("ls-files", "--unmerged") != "" {
+		return nil, errUnmergedIndex
+	}
 	staged := git.RunUnchecked("diff", "--cached", "--name-only")
 	if staged != "" {
 		count := len(strings.Split(staged, "\n"))
-		return newUndoState(undoStage, fmt.Sprintf("%d staged file%s", count, ui.Plural(count)), "Unstage all files. Changes stay in your working tree.", "reset", "-q", "HEAD")
+		// No "HEAD" argument, so this also works before the first commit.
+		return newUndoState(undoStage, fmt.Sprintf("%d staged file%s", count, ui.Plural(count)), "Unstage all files. Changes stay in your working tree.", "reset", "-q"), nil
 	}
 
 	// Priority 4: the newest reflog entry of the current branch (of HEAD when
@@ -92,31 +103,48 @@ func detectUndoState() *undoState {
 	isCommit := strings.HasPrefix(action, "commit")
 	isMerge := strings.HasPrefix(action, "merge ")
 	if (!isCommit && !isMerge) || strings.HasPrefix(action, "commit (initial)") {
-		return nil
+		return nil, nil
 	}
 	_, shortHash, msg, _, date := git.LastCommit()
 	if shortHash == "" {
-		return nil
+		return nil, nil
 	}
 	// Check for an amend first: amending a merge commit leaves a commit with
 	// two parents, and undoing that must restore the merge as it was before
 	// the amend, not drop the merge.
 	if strings.HasPrefix(action, "commit (amend)") {
 		return &undoState{undoAmend, "amended commit", "git reset --soft " + short + "@{1}",
-			[]string{"reset", "--soft", ref + "@{1}"}, "Restore pre-amend state. Your changes will be preserved."}
+			[]string{"reset", "--soft", ref + "@{1}"}, "Restore pre-amend state. Your changes will be preserved."}, nil
 	}
 	parents := strings.Fields(git.RunUnchecked("rev-list", "--parents", "-n", "1", "HEAD"))
 	if len(parents) > 2 {
 		return newUndoState(undoMergeCommit, fmt.Sprintf("merge commit \"%s\" (%s)", msg, shortHash),
 			"Reset to before the merge commit. Uncommitted changes are kept; git refuses if they would be overwritten.",
-			"reset", "--keep", "HEAD~1")
+			"reset", "--keep", "HEAD~1"), nil
 	}
 	if isMerge || len(parents) < 2 {
 		// A fast-forward merge or a root commit: there is no single commit to drop.
-		return nil
+		return nil, nil
 	}
 	return newUndoState(undoCommit, fmt.Sprintf("commit \"%s\" (%s, %s)", msg, shortHash, git.TimeAgo(date)),
-		"Soft reset to previous commit. Your changes will be preserved in staging.", "reset", "--soft", "HEAD~1")
+		"Soft reset to previous commit. Your changes will be preserved in staging.", "reset", "--soft", "HEAD~1"), nil
+}
+
+// headRef names what HEAD points at: refs/heads/<branch>, or "HEAD" when
+// detached. Redo compares it so it never moves a different branch that
+// happens to point at the same commit.
+func headRef() string {
+	if ref, err := git.Run("symbolic-ref", "-q", "HEAD"); err == nil && ref != "" {
+		return ref
+	}
+	return "HEAD"
+}
+
+func describeRef(ref string) string {
+	if ref == "HEAD" {
+		return "a detached HEAD"
+	}
+	return strings.TrimPrefix(ref, "refs/heads/")
 }
 
 func runUndo(cmd *cobra.Command, args []string) error {
@@ -131,7 +159,11 @@ func runUndo(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	state := detectUndoState()
+	state, err := detectUndoState()
+	if err != nil {
+		ui.PrintError("Can't undo: " + err.Error() + ".")
+		return nil
+	}
 	if state == nil {
 		ui.PrintInfo("Nothing to undo.")
 		return nil
@@ -158,19 +190,26 @@ func runUndo(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	preRef := git.RunUnchecked("rev-parse", "HEAD")
+	preRef := git.RunUnchecked("rev-parse", "--verify", "-q", "HEAD")
 	indexTree := ""
 	if state.Type == undoStage {
-		// Remember the exact index so redo can restore it.
-		indexTree = git.RunUnchecked("write-tree")
+		// Remember the exact index so redo can restore it. Without it a redo
+		// could only guess, so don't unstage anything.
+		tree, err := git.Run("write-tree")
+		if err != nil || tree == "" {
+			ui.PrintError(fmt.Sprintf("Can't record the staged files, so nothing was unstaged: %v", err))
+			return nil
+		}
+		indexTree = tree
 	}
+	branchRef := headRef()
 
 	if _, err := git.Run(state.Args...); err != nil {
 		ui.PrintError(fmt.Sprintf("Undo failed: %s", err))
 		return nil
 	}
 
-	postRef := git.RunUnchecked("rev-parse", "HEAD")
+	postRef := git.RunUnchecked("rev-parse", "--verify", "-q", "HEAD")
 	saveUndoHistory(undoEntry{
 		Action:    state.Type,
 		Desc:      "Undo " + state.Desc,
@@ -178,6 +217,7 @@ func runUndo(cmd *cobra.Command, args []string) error {
 		PreRef:    preRef,
 		PostRef:   postRef,
 		IndexTree: indexTree,
+		Branch:    branchRef,
 	})
 
 	fmt.Println()
@@ -227,19 +267,48 @@ func runRedo(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	currentHead := git.RunUnchecked("rev-parse", "HEAD")
-	if last.PostRef != "" && currentHead != last.PostRef {
+	if last.Action == undoMergeConflict || last.Action == undoRebase || last.Action == undoCherryPick {
+		ui.PrintInfo("An aborted merge, rebase or cherry-pick can't be redone. Start it again with git.")
+		return nil
+	}
+	if last.Branch == "" {
+		ui.PrintError("Cannot redo. This undo was recorded by an older gx that did not note the branch.")
+		ui.PrintInfo("Use `gx undo --history` to review past actions.")
+		return nil
+	}
+	if cur := headRef(); cur != last.Branch {
+		ui.PrintError(fmt.Sprintf("Cannot redo. The undo was made on %s, but you are on %s.", describeRef(last.Branch), describeRef(cur)))
+		fmt.Printf("  Switch back to %s first.\n", describeRef(last.Branch))
+		return nil
+	}
+	currentHead := git.RunUnchecked("rev-parse", "--verify", "-q", "HEAD")
+	if currentHead != last.PostRef {
 		ui.PrintError("Cannot redo. Repo state has changed since last undo.")
 		fmt.Printf("  Expected HEAD at %s, but found %s.\n", safeShort(last.PostRef, 7), safeShort(currentHead, 7))
 		ui.PrintInfo("Use `gx undo --history` to review past actions.")
 		return nil
 	}
 
-	if last.Action == undoMergeConflict || last.Action == undoRebase || last.Action == undoCherryPick {
-		ui.PrintInfo("An aborted merge, rebase or cherry-pick can't be redone. Start it again with git.")
-		return nil
+	var redoArgs []string
+	switch last.Action {
+	case undoStage:
+		if last.IndexTree == "" {
+			ui.PrintError("Cannot redo. The staged files were not recorded.")
+			return nil
+		}
+		// read-tree replaces the whole index: refuse if anything was staged
+		// since the undo, rather than silently unstage it.
+		if _, err := git.Run("diff", "--cached", "--quiet"); err != nil {
+			ui.PrintError("Cannot redo. Files have been staged since the undo; redo would replace them.")
+			return nil
+		}
+		redoArgs = []string{"read-tree", last.IndexTree}
+	case undoMergeCommit:
+		redoArgs = []string{"reset", "--keep", last.PreRef}
+	default:
+		redoArgs = []string{"reset", "--soft", last.PreRef}
 	}
-	if last.PreRef == "" {
+	if last.Action != undoStage && last.PreRef == "" {
 		ui.PrintError("Cannot redo. No pre-state reference found.")
 		return nil
 	}
@@ -254,18 +323,7 @@ func runRedo(cmd *cobra.Command, args []string) error {
 
 	// None of these touch uncommitted changes in the working tree: --soft
 	// leaves it alone, --keep refuses instead of overwriting local edits, and
-	// read-tree only replaces the index.
-	var redoArgs []string
-	switch {
-	case last.Action == undoStage && last.IndexTree != "":
-		redoArgs = []string{"read-tree", last.IndexTree}
-	case last.Action == undoStage:
-		redoArgs = []string{"add", "-A"}
-	case last.Action == undoMergeCommit:
-		redoArgs = []string{"reset", "--keep", last.PreRef}
-	default:
-		redoArgs = []string{"reset", "--soft", last.PreRef}
-	}
+	// read-tree only replaces the index (checked above to hold nothing new).
 	if _, err := git.Run(redoArgs...); err != nil {
 		ui.PrintError(fmt.Sprintf("Redo failed: %s", err))
 		return nil
@@ -289,7 +347,10 @@ type undoEntry struct {
 	PreRef    string `json:"pre_state_ref"`
 	PostRef   string `json:"post_state_ref"`
 	IndexTree string `json:"index_tree,omitempty"`
-	Undone    bool   `json:"undone"`
+	// Branch is the ref HEAD pointed at (refs/heads/<name>, or "HEAD" when
+	// detached). Empty in entries written by older versions.
+	Branch string `json:"branch,omitempty"`
+	Undone bool   `json:"undone"`
 }
 
 func undoHistoryPath() string {
