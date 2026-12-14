@@ -199,6 +199,15 @@ def _sync_with_update_refs(state: SyncState) -> bool:
     chain = state.chain
     root, tip = chain[0], chain[-1]
     console.print(f"  Rebasing stack onto {root} (using --update-refs)...")
+    # --update-refs never moves a branch that is checked out, and the branch
+    # sync was started from still counts as checked out while git rebases
+    # another one. Start from the tip so only the tip is checked out, and
+    # the rebase moves it directly.
+    try:
+        checkout_branch(tip)
+    except GitError as e:
+        print_error(f"Failed to check out {tip}: {e}")
+        return False
     state.stopped_at = chain[1]
     result = _rebase(["rebase", "--update-refs", "--onto", _sha(root), state.fork_points[chain[1]], tip])
     if result.returncode != 0:

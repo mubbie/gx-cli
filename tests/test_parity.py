@@ -887,6 +887,31 @@ def test_sync_dry_run_reports_the_strategy_it_will_use(tmp_path):
         assert "will use --update-refs strategy" in res.out
 
 
+@pytest.mark.parametrize("strategy", ["update-refs", "onto"])
+def test_sync_from_a_middle_branch_moves_every_branch(tmp_path, strategy):
+    """git rebase --update-refs never moves a checked-out branch, so starting from B left B behind."""
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.branch("B", "A", "b1")
+        r.branch("C", "B", "c1")
+        r.stack({"A": "main", "B": "A", "C": "B"})
+        r.push("A", "B", "C")
+        r.git("checkout", "-q", "main")
+        r.commit("m2")
+        r.push("main")
+        if strategy == "onto":
+            r.git("branch", "other", "B")
+        r.git("checkout", "-q", "B")
+
+    go, _ = both(tmp_path, setup, ["sync"])
+    assert go.code == 0, go.out
+    assert f"using --{strategy}" in go.out
+    r = go.repo
+    assert r.subjects("C", "main") == ["c1", "b1", "a1"]
+    assert go.snap["head"] == "refs/heads/B"
+    for b in ("A", "B", "C"):
+        assert r.git("rev-parse", b) == r.git("rev-parse", b, cwd=r.origin)
+
 def test_sync_after_new_commit_on_parent_keeps_it(tmp_path):
     """A gained a commit after B was stacked: --update-refs would reset A to the old one."""
     def setup(r: Repo) -> None:

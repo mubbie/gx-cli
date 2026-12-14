@@ -502,6 +502,14 @@ func syncUpdateRefs(state *syncState) bool {
 	root, tip := chain[0], chain[len(chain)-1]
 	fmt.Printf("  Rebasing stack onto %s (using --update-refs)...\n", root)
 	rootSHA := git.RunUnchecked("rev-parse", "--verify", "-q", "refs/heads/"+root)
+	// --update-refs never moves a branch that is checked out, and the branch
+	// sync was started from still counts as checked out while git rebases
+	// another one. Start from the tip so only the tip is checked out, and
+	// the rebase moves it directly.
+	if err := git.Checkout(tip); err != nil {
+		ui.PrintError(fmt.Sprintf("Failed to check out %s: %s", tip, err))
+		return false
+	}
 	state.Stopped = chain[1]
 	out, err := git.RunCombined("rebase", "--update-refs", "--onto", rootSHA, state.ForkPoints[chain[1]], tip)
 	if err != nil {
