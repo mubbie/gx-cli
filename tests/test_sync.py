@@ -228,3 +228,34 @@ def test_restore_old_heads_keeps_work_made_after_the_sync_started(tmp_path, monk
     assert _restore_old_heads(state) == (["B"], ["A"], [])
     assert git("rev-parse", "A") == new_a
     assert git("rev-parse", "B") == old_b
+
+
+@pytest.mark.parametrize("edit", [
+    lambda d: d["fork_points"].update(A=None),
+    lambda d: d["fork_points"].update(A=""),
+    lambda d: d["parents"].__setitem__(1, "ghost"),
+    lambda d: d["own_commits"].update(A="1"),
+    lambda d: d["own_commits"].update(A=True),
+    lambda d: d.update(stopped_at="ghost"),
+    lambda d: d.update(chain=None),
+], ids=["fork-null", "fork-empty", "parent-ghost", "count-string", "count-bool", "stopped-ghost", "chain-null"])
+def test_damaged_sync_state_is_refused_cleanly(git_repo, edit):
+    # Python crashed with a TypeError or KeyError on these, or read them.
+    from gx.commands.sync import _load_state
+    from gx.utils.git import GitError
+
+    sha = "a" * 40
+    data = {
+        "chain": ["main", "A"], "parents": ["", "main"],
+        "old_heads": {"main": sha, "A": sha}, "fork_points": {"A": sha}, "own_commits": {"A": 1},
+        "leases": {}, "original_branch": "A", "original_sha": sha, "stopped_at": "A",
+    }
+    path = git_repo / ".git" / "gx" / "sync_state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chdir(git_repo)
+    path.write_text(json.dumps(data))
+    assert _load_state() is not None
+    edit(data)
+    path.write_text(json.dumps(data))
+    with pytest.raises(GitError, match="can't read"):
+        _load_state()

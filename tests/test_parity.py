@@ -1126,6 +1126,7 @@ def test_init(tmp_path):
     assert go.code == 0
 
 
+
 @pytest.mark.parametrize("args", [
     ["sync"], ["stack", "a", "main"], ["undo"], ["nuke", "x", "--yes"], ["up"], ["graph"], ["init"],
     ["retarget", "a", "b"], ["sweep", "--yes"], ["parent"],
@@ -1758,6 +1759,332 @@ def test_sync_continue_while_rebase_is_unfinished_or_after_abort(tmp_path):
 def test_sync_continue_without_a_stopped_sync(tmp_path):
     go, _ = both(tmp_path, linear_stack, ["sync", "--continue"])
     assert go.code == 1
+
+
+# ---------------------------------------------------------------------------
+# what sync --continue accepts (see continueSync / _continue_sync)
+# ---------------------------------------------------------------------------
+
+def _pushed_parent_then_conflict(r: Repo) -> None:
+    """main -> A -> {B, C}: A is rebased and pushed, then B conflicts with main."""
+    r.branch("A", "main", "a")
+    r.branch("B", "A")
+    r.commit("b", "b.txt", "from B\n")
+    r.branch("C", "A", "c")
+    r.stack({"A": "main", "B": "A", "C": "A"})
+    r.push("A", "B", "C")
+    r.git("checkout", "-q", "main")
+    r.commit("m2", "b.txt", "from main\n")
+    r.push("main")
+    r.git("checkout", "-q", "B")
+
+
+def _amend_pushed_parent(r: Repo) -> None:
+    # B's rebase now applies cleanly onto the amended A.
+    r.git("rebase", "--abort")
+    r.git("checkout", "-q", "A")
+    r.write("b.txt", "from B\n")
+    r.git("add", "b.txt")
+    r.git("commit", "-q", "--amend", "-m", "a amended")
+
+
+def _resolve_and_reset_pushed_parent(r: Repo) -> None:
+    r.write("b.txt", "resolved\n")
+    r.git("add", "b.txt")
+    r.git("-c", "core.editor=true", "rebase", "--continue")
+    r.git("branch", "-f", "A", "main")
+
+
+@pytest.mark.parametrize("change", [_amend_pushed_parent, _resolve_and_reset_pushed_parent])
+def test_sync_continue_refuses_a_pushed_branch_that_changed(tmp_path, change):
+    # A was pushed when the sync stopped; amending A or resetting it to main
+    # afterwards still passed the checks, so --continue force-pushed B and C
+    # onto a commit that was never pushed and left origin/A behind.
+    go, py = both(tmp_path, _pushed_parent_then_conflict, ["sync", "main", "A", "B", "C"])
+    for res in (go, py):
+        assert "Pushed A" in res.out and res.snap["sync_state"]["pushed"] == ["A"], res.out
+    go, py = again(go, py, ["sync", "--continue"], before=change)
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 1, res.out
+        out = " ".join(res.out.split())
+        assert "A changed since the sync pushed it" in out, res.out
+        pushed = res.snap["sync_state"]["leases"]["A"]
+        assert f"git branch -f A {pushed}" in out, res.out
+        assert r.git("rev-parse", "A", cwd=r.origin) == pushed
+        for b in ("B", "C"):
+            assert r.git("rev-parse", b, cwd=r.origin) == r.git("rev-parse", f"refs/remotes/origin/{b}")
+        assert res.snap["sync_state"] is not None
+    # Putting A back lets the sync finish.
+    go, py = again(go, py, ["sync", "--continue"],
+                   before=lambda r: r.git("branch", "-f", "A", r.snapshot()["sync_state"]["leases"]["A"])
+                   if r.git("symbolic-ref", "--short", "HEAD") != "A"
+                   else r.git("reset", "-q", "--keep", r.snapshot()["sync_state"]["leases"]["A"]))
+    for res in (go, py):
+        assert "changed since" not in res.out, res.out
+        if change is _resolve_and_reset_pushed_parent:
+            assert res.code == 0, res.out
+            assert res.snap["sync_state"] is None
+        else:
+            # B was aborted, so it conflicts with main again.
+            assert "Rebase conflict" in res.out, res.out
+
+
+def _unpushed_parent_already_synced(r: Repo) -> None:
+    """main -> A -> B already in place; A has a commit that was never pushed."""
+    r.branch("A", "main", "a1")
+    r.push("A")
+    r.commit("a2")
+    r.branch("B", "A", "b1")
+    r.git("push", "-q", "origin", "B")
+    r.stack({"A": "main", "B": "A"})
+    r.git("checkout", "-q", "main")
+
+
+def _locked_index(r: Repo) -> None:
+    _unpushed_parent_already_synced(r)
+    (r.work / ".git" / "index.lock").write_text("")
+
+
+def _refusing_hook(r: Repo) -> None:
+    # A already sits on main (with an unpushed commit); B needs rebasing onto
+    # A's new commit, and git refuses to start that rebase.
+    r.branch("A", "main", "a1")
+    r.push("A")
+    r.branch("B", "A", "b1")
+    r.git("push", "-q", "origin", "B")
+    r.git("checkout", "-q", "A")
+    r.commit("a2")
+    r.stack({"A": "main", "B": "A"})
+    r.git("checkout", "-q", "main")
+    hook = r.work / ".git" / "hooks" / "pre-rebase"
+    hook.write_text("#!/bin/sh\necho 'rebasing is blocked here' >&2\nexit 1\n")
+    hook.chmod(0o755)
+
+
+def _hidden_untracked_file(r: Repo) -> None:
+    _unpushed_parent_already_synced(r)
+    r.git("checkout", "-q", "B")
+    r.commit("collide", "collide.txt", "from B\n")
+    r.git("push", "-q", "origin", "B")
+    r.git("checkout", "-q", "main")
+    r.git("config", "status.showUntrackedFiles", "no")
+    r.write("collide.txt", "local\n")
+
+
+@pytest.mark.parametrize("setup", [_locked_index, _refusing_hook, _hidden_untracked_file])
+def test_sync_pushes_nothing_when_it_fails_before_rebasing(tmp_path, setup):
+    # When the checkout of the tip failed (or git refused to start the
+    # rebase), A and B already sat on their parents, so sync counted them as
+    # finished: it force-pushed A's unpushed commit and saved a state file
+    # that "stopped at" nothing.
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch", "main", "A", "B"])
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 1, res.out
+        assert "Pushed" not in res.out and "Sync stopped at ." not in res.out, res.out
+        assert r.git("rev-parse", "A", cwd=r.origin) == r.git("rev-parse", "A~1")
+        assert r.git("rev-parse", "B", cwd=r.origin) == r.git("rev-parse", "refs/remotes/origin/B")
+        assert res.snap["sync_state"] is None
+        assert res.snap["head"] == "refs/heads/main"
+        assert ("uncommitted changes" if setup is _hidden_untracked_file else "Nothing was changed") in res.out
+
+
+def _linear_conflict(at: str, names: tuple[str, ...] = ("A", "B", "C")) -> Callable[[Repo], None]:
+    """main -> A -> B -> C (synced with --update-refs) where branch `at` conflicts with main."""
+    def setup(r: Repo) -> None:
+        parent = "main"
+        for name in names:
+            r.branch(name, parent)
+            r.commit(f"{name.lower()}1", "cf.txt" if name == at else f"{name}.txt", f"from {name}\n")
+            parent = name
+        r.stack(dict(zip(names, ("main",) + names[:-1])))
+        r.push(*names)
+        r.git("checkout", "-q", "main")
+        r.commit("m2", "cf.txt", "from main\n")
+        r.push("main")
+        r.git("checkout", "-q", names[-1])
+    return setup
+
+
+def _resolve_then_commit_on(branch: str) -> Callable[[Repo], None]:
+    def change(r: Repo) -> None:
+        _resolve_cf(r)
+        r.git("checkout", "-q", branch)
+        r.commit("follow-up")
+    return change
+
+
+def _resolve_cf(r: Repo) -> None:
+    r.write("cf.txt", "resolved\n")
+    r.git("add", "cf.txt")
+    r.git("-c", "core.editor=true", "rebase", "--continue")
+
+
+@pytest.mark.parametrize("at, commit_on", [("A", "A"), ("B", "B"), ("B", "A"), ("C", "C"), ("A", None)])
+def test_sync_continue_after_an_update_refs_conflict(tmp_path, at, commit_on):
+    # A --update-refs sync always said it stopped at the first branch, and
+    # finishing the rebase moves every branch: a follow-up commit on any of
+    # them made --continue fail with "B changed since the sync stopped".
+    go, py = both(tmp_path, _linear_conflict(at), ["sync"])
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert "--update-refs" in res.out and f"Sync stopped at {at}." in res.out, res.out
+        assert res.snap["sync_state"]["update_refs"] is True
+        assert res.snap["sync_state"]["stopped_at"] == at
+    change = _resolve_then_commit_on(commit_on) if commit_on else _resolve_cf
+    go, py = again(go, py, ["sync", "--continue"], before=change)
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        expected = ["a1", "b1", "c1"]
+        if commit_on:
+            expected.insert(expected.index(f"{commit_on.lower()}1") + 1, "follow-up")
+        assert r.subjects("C", "main") == list(reversed(expected)), res.out
+        assert r.git("show", "C:cf.txt") == "resolved"
+        for b in ("A", "B", "C"):
+            assert r.git("rev-parse", b) == r.git("rev-parse", b, cwd=r.origin)
+        assert res.snap["sync_state"] is None
+
+
+def test_sync_continue_refuses_an_amended_parent_after_update_refs(tmp_path):
+    # Amending A after the rebase would leave B carrying A's old commit.
+    def amend_a(r: Repo) -> None:
+        _resolve_cf(r)
+        r.git("checkout", "-q", "A")
+        r.git("commit", "-q", "--amend", "--allow-empty", "-m", "a1 amended")
+
+    go, py = both(tmp_path, _linear_conflict("A"), ["sync"])
+    snaps = {}
+    for res in (go, py):
+        amend_a(res.repo)
+        snaps[res.repo.work] = res.repo.snapshot()
+    go, py = again(go, py, ["sync", "--continue"])
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert "B changed since the sync stopped, and A got new commits too" in " ".join(res.out.split()), res.out
+        assert res.snap == snaps[res.repo.work]
+
+
+def test_sync_continue_example_from_the_docs(tmp_path):
+    # commands/sync.mdx: commit more on the stopped branch, then continue.
+    setup = _linear_conflict("feature/auth", ("feature/auth", "feature/tests"))
+    go, py = both(tmp_path, setup, ["sync"])
+    go, py = again(go, py, ["sync", "--continue", "--dry-run"], before=_resolve_then_commit_on("feature/auth"))
+    for res in (go, py):
+        assert res.code == 0, res.out
+        plan = [ln.strip() for ln in res.out.splitlines() if ln.strip()]
+        assert plan[1:] == [
+            "Would continue sync: main -> feature/auth -> feature/tests",
+            "Rebase feature/tests onto feature/auth",
+            "Push feature/auth, feature/tests with --force-with-lease --force-if-includes",
+        ], res.out
+    go, py = again(go, py, ["sync", "--continue"])
+    for res in (go, py):
+        assert res.code == 0, res.out
+        lines = [ln.strip() for ln in res.out.splitlines() if ln.strip()]
+        assert lines == [
+            "Continuing sync: main -> feature/auth -> feature/tests",
+            "Rebasing stack (using --onto)...",
+            "OK Rebased feature/auth",
+            "OK Rebased feature/tests",
+            "Pushing updated branches...",
+            "OK Pushed feature/auth",
+            "OK Pushed feature/tests",
+            "OK Stack sync complete. 2 branches updated.",
+        ], res.out
+
+
+def _damage(edit: Callable[[dict], object]) -> Callable[[Repo], None]:
+    def damage(r: Repo) -> None:
+        r.git("rebase", "--abort")
+        path = r.work / ".git" / "gx" / "sync_state.json"
+        data = json.loads(path.read_text())
+        new = edit(data)
+        path.write_text(json.dumps(data if new is None else new))
+    return damage
+
+
+@pytest.mark.parametrize("edit", [
+    lambda d: d["fork_points"].update(B=None),
+    lambda d: d["fork_points"].update(B=""),
+    lambda d: d["fork_points"].update(B="--output=x"),
+    lambda d: d["old_heads"].update(A="abc123"),
+    lambda d: d["parents"].__setitem__(2, "ghost"),
+    lambda d: d["parents"].__setitem__(1, "B"),
+    lambda d: d["own_commits"].update(B="1"),
+    lambda d: d["own_commits"].update(B=1.5),
+    lambda d: d["own_commits"].update(B=-1),
+    lambda d: d["own_commits"].update(B=True),
+    lambda d: d.update(stopped_at="ghost"),
+    lambda d: d.update(pushed=["ghost"]),
+    lambda d: d.update(leases={"A": None}),
+    lambda d: d.update(chain=["main", "A", "A"], parents=["", "main", "A"]),
+    lambda d: d.update(update_refs="yes"),
+    lambda d: d.update(chain="main"),
+    lambda d: ["not", "a", "state"],
+    lambda d: None if d.clear() else {},
+], ids=[
+    "fork-null", "fork-empty", "fork-option", "short-head", "parent-ghost", "parent-later", "count-string",
+    "count-float", "count-negative", "count-bool", "stopped-ghost", "pushed-ghost", "lease-null",
+    "duplicate", "flag-string", "chain-string", "list", "empty",
+])
+def test_sync_continue_refuses_a_damaged_state(tmp_path, edit):
+    # Python crashed (TypeError, KeyError) and Go ran `git rebase ''` on
+    # these; a string count was read by Python and refused by Go.
+    go, py = both(tmp_path, _stopped_on_a, ["sync", "--no-fetch"])
+    for res in (go, py):
+        _damage(edit)(res.repo)
+    snaps = {res.repo.work: res.repo.snapshot() for res in (go, py)}
+    go, py = again(go, py, ["sync", "--continue"])
+    for res in (go, py):
+        assert res.code == 1, res.out
+        out = " ".join(res.out.split())
+        assert "can't read" in out and "delete it and run gx sync again" in out, res.out
+        assert "Traceback" not in res.out and "Rebasing" not in res.out, res.out
+        assert res.snap == snaps[res.repo.work]
+
+
+def test_sync_continue_checks_worktrees_like_a_fresh_sync(tmp_path):
+    def abort_and_lock_b(r: Repo) -> None:
+        r.git("rebase", "--abort")
+        r.git("checkout", "-q", "main")
+        r.git("worktree", "add", "-q", str(r.base / "wt"), "B")
+
+    go, py = both(tmp_path, _conflicting_sibling_stack, ["sync", "main", "A", "B", "C"])
+    for res in (go, py):
+        abort_and_lock_b(res.repo)
+    snaps = {res.repo.work: res.repo.snapshot() for res in (go, py)}
+    go, py = again(go, py, ["sync", "--continue", "--dry-run"])
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert "Would abort: B is checked out in another worktree" in " ".join(res.out.split()), res.out
+        assert res.snap == snaps[res.repo.work]
+    go, py = again(go, py, ["sync", "--continue"])
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert "Can't sync: B is checked out in another worktree" in " ".join(res.out.split()), res.out
+        assert res.snap == snaps[res.repo.work]
+
+
+def test_sync_continue_refuses_a_root_behind_its_remote(tmp_path):
+    def resolve_and_land_on_main(r: Repo) -> None:
+        _resolve(r)
+        other = r.base / "other"
+        r.git("clone", "-q", str(r.origin), str(other), cwd=r.base)
+        (other / "landed.txt").write_text("landed\n")
+        r.git("add", "landed.txt", cwd=other)
+        r.git("commit", "-q", "-m", "landed", cwd=other)
+        r.git("push", "-q", "origin", "main", cwd=other)
+
+    go, py = both(tmp_path, _conflicting_sibling_stack, ["sync", "main", "A", "B", "C"])
+    go, py = again(go, py, ["sync", "--continue"], before=resolve_and_land_on_main)
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 1, res.out
+        assert "main is 1 commit behind origin/main" in " ".join(res.out.split()), res.out
+        assert r.git("rev-parse", "B", cwd=r.origin) != r.git("rev-parse", "B")
+        assert res.snap["sync_state"] is not None
 
 
 # ---------------------------------------------------------------------------

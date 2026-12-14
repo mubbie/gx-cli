@@ -343,3 +343,139 @@ func TestRestoreOldHeadsKeepsWorkMadeAfterTheSyncStarted(t *testing.T) {
 		t.Fatalf("B = %s, want its pre-sync %s", got, oldB)
 	}
 }
+
+func writeFileT(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A was pushed when the sync stopped on B. Amending A afterwards still
+// passed --continue's checks, so it force-pushed B and C onto a commit that
+// was never pushed and left origin/A behind.
+func TestSyncContinueRefusesAPushedBranchThatChanged(t *testing.T) {
+	work, origin := newOriginRepo(t)
+	gitT(t, work, "checkout", "--quiet", "-b", "A")
+	commitFile(t, work, "a.txt")
+	gitT(t, work, "checkout", "--quiet", "-b", "B")
+	writeFileT(t, work, "b.txt", "from B\n")
+	gitT(t, work, "add", "b.txt")
+	gitT(t, work, "commit", "--quiet", "-m", "b")
+	gitT(t, work, "checkout", "--quiet", "-b", "C", "A")
+	commitFile(t, work, "c.txt")
+	writeStack(t, work, map[string]string{"A": "main", "B": "A", "C": "A"})
+	gitT(t, work, "push", "--quiet", "origin", "A", "B", "C")
+	gitT(t, work, "checkout", "--quiet", "main")
+	writeFileT(t, work, "b.txt", "from main\n")
+	gitT(t, work, "add", "b.txt")
+	gitT(t, work, "commit", "--quiet", "-m", "m2")
+	gitT(t, work, "push", "--quiet", "origin", "main")
+	gitT(t, work, "checkout", "--quiet", "B")
+
+	if err := runGx(t, work, "sync", "main", "A", "B", "C"); err == nil {
+		t.Fatal("expected a conflict on B")
+	}
+	pushedA := gitT(t, origin, "rev-parse", "A")
+	gitT(t, work, "rebase", "--abort")
+	gitT(t, work, "checkout", "--quiet", "A")
+	writeFileT(t, work, "b.txt", "from B\n")
+	gitT(t, work, "add", "b.txt")
+	gitT(t, work, "commit", "--quiet", "--amend", "-m", "a amended")
+	remote := gitT(t, origin, "for-each-ref", "--format=%(refname) %(objectname)")
+
+	err := runGx(t, work, "sync", "--continue")
+	if err == nil || !strings.Contains(err.Error(), "A changed since the sync pushed it") || !strings.Contains(err.Error(), pushedA) {
+		t.Fatalf("expected the amended A to be refused, got %v", err)
+	}
+	if got := gitT(t, origin, "for-each-ref", "--format=%(refname) %(objectname)"); got != remote {
+		t.Fatalf("--continue changed the remote:\n%s\nwas\n%s", got, remote)
+	}
+}
+
+// After an --update-refs sync stopped on A, finishing the rebase moves every
+// branch. A commit added to A afterwards made --continue refuse B.
+func TestSyncContinueAfterUpdateRefsTakesAFollowUpCommit(t *testing.T) {
+	work, origin := newOriginRepo(t)
+	gitT(t, work, "checkout", "--quiet", "-b", "A")
+	writeFileT(t, work, "cf.txt", "from A\n")
+	gitT(t, work, "add", "cf.txt")
+	gitT(t, work, "commit", "--quiet", "-m", "a1")
+	gitT(t, work, "checkout", "--quiet", "-b", "B")
+	commitFile(t, work, "b.txt")
+	writeStack(t, work, map[string]string{"A": "main", "B": "A"})
+	gitT(t, work, "push", "--quiet", "origin", "A", "B")
+	gitT(t, work, "checkout", "--quiet", "main")
+	writeFileT(t, work, "cf.txt", "from main\n")
+	gitT(t, work, "add", "cf.txt")
+	gitT(t, work, "commit", "--quiet", "-m", "m2")
+	gitT(t, work, "push", "--quiet", "origin", "main")
+	gitT(t, work, "checkout", "--quiet", "B")
+
+	if err := runGx(t, work, "sync", "--no-fetch"); err == nil {
+		t.Fatal("expected a conflict on A")
+	}
+	writeFileT(t, work, "cf.txt", "resolved\n")
+	gitT(t, work, "add", "cf.txt")
+	gitT(t, work, "rebase", "--continue")
+	gitT(t, work, "checkout", "--quiet", "A")
+	commitFile(t, work, "follow-up.txt")
+
+	if err := runGx(t, work, "sync", "--continue"); err != nil {
+		t.Fatal(err)
+	}
+	if got := subjects(t, work, "main..B"); got != "add b.txt,add follow-up.txt,a1" {
+		t.Fatalf("B = %q", got)
+	}
+	for _, b := range []string{"A", "B"} {
+		if gitT(t, work, "rev-parse", b) != gitT(t, origin, "rev-parse", b) {
+			t.Fatalf("%s was not pushed", b)
+		}
+	}
+}
+
+func TestSyncStateValidate(t *testing.T) {
+	sha := func(c byte) string { return strings.Repeat(string(c), 40) }
+	good := func() *syncState {
+		return &syncState{
+			Chain:      []string{"main", "A", "B"},
+			Parents:    []string{"", "main", "A"},
+			OldHeads:   map[string]string{"main": sha('1'), "A": sha('2'), "B": sha('3')},
+			ForkPoints: map[string]string{"A": sha('1'), "B": sha('2')},
+			OwnCommits: map[string]int{"A": 1, "B": 1},
+			Leases:     map[string]string{"A": sha('2')},
+			Pushed:     []string{"A"},
+			Finished:   map[string]string{"A": sha('4')},
+			Stopped:    "B",
+		}
+	}
+	if err := good().validate(); err != nil {
+		t.Fatalf("a good state was refused: %v", err)
+	}
+	for name, damage := range map[string]func(s *syncState){
+		"empty fork point":   func(s *syncState) { s.ForkPoints["B"] = "" },
+		"option fork point":  func(s *syncState) { s.ForkPoints["B"] = "--output=x" },
+		"missing old head":   func(s *syncState) { delete(s.OldHeads, "A") },
+		"short old head":     func(s *syncState) { s.OldHeads["A"] = "abc" },
+		"unknown parent":     func(s *syncState) { s.Parents[2] = "ghost" },
+		"later parent":       func(s *syncState) { s.Parents[1] = "B" },
+		"root with parent":   func(s *syncState) { s.Parents[0] = "x" },
+		"duplicate branch":   func(s *syncState) { s.Chain[2] = "A" },
+		"missing count":      func(s *syncState) { delete(s.OwnCommits, "B") },
+		"negative count":     func(s *syncState) { s.OwnCommits["B"] = -1 },
+		"unknown stop":       func(s *syncState) { s.Stopped = "ghost" },
+		"root stop":          func(s *syncState) { s.Stopped = "main" },
+		"pushed without":     func(s *syncState) { s.Pushed = []string{"B"} },
+		"lease for root":     func(s *syncState) { s.Leases["main"] = sha('1') },
+		"empty lease":        func(s *syncState) { s.Leases["A"] = "" },
+		"finished elsewhere": func(s *syncState) { s.Finished["ghost"] = sha('1') },
+		"short chain":        func(s *syncState) { s.Chain, s.Parents = s.Chain[:1], s.Parents[:1] },
+		"bad original":       func(s *syncState) { s.OriginalSHA = "HEAD" },
+	} {
+		s := good()
+		damage(s)
+		if err := s.validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
