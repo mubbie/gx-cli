@@ -17,6 +17,9 @@ func gitT(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	c := exec.Command("git", args...)
 	c.Dir = dir
+	// The caller's editor (GIT_EDITOR overrides core.editor) must not run,
+	// e.g. for rebase --continue.
+	c.Env = append(os.Environ(), "GIT_EDITOR=true")
 	out, err := c.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %s\n%s", args, err, out)
@@ -274,7 +277,7 @@ func TestSyncContinueRefusesWhenTheRootMoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	gitT(t, work, "add", "cf.txt")
-	gitT(t, work, "-c", "core.editor=true", "rebase", "--continue")
+	gitT(t, work, "rebase", "--continue")
 	gitT(t, work, "checkout", "--quiet", "main")
 	gitT(t, work, "commit", "--quiet", "--amend", "--allow-empty", "-m", "m2 amended")
 	gitT(t, work, "checkout", "--quiet", "A")
@@ -297,3 +300,4 @@ func TestIsLinearChainLooksOnlyAtTheChain(t *testing.T) {
 		t.Fatal("B and C are siblings")
 	}
 }
+
