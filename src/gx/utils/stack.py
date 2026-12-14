@@ -224,37 +224,39 @@ def get_descendants(branch: str) -> list[str]:
     return result
 
 
-def topo_sort(branches_list: list[str]) -> list[str]:
-    """Sort branches so parents always come before children (Kahn's algorithm)."""
-    config = load_stack_config()
+def topo_sort(branches_list: list[str], config: dict | None = None) -> list[str]:
+    """Sort branches so parents always come before children (Kahn's algorithm).
+
+    Branches that don't depend on each other keep the order they were given
+    in, so a chain like "main feature-a feature-b" without stack metadata
+    stays as written instead of being sorted by name.
+    """
+    if config is None:
+        config = load_stack_config()
     branches = config["branches"]
     branch_set = set(branches_list)
 
-    children_of: dict[str, list[str]] = {b: [] for b in branches_list}
+    children_of: dict[str, list[str]] = {}
     in_degree: dict[str, int] = {b: 0 for b in branches_list}
-
     for branch in branches_list:
-        if branch in branches:
-            parent = branches[branch]["parent"]
-            if parent in branch_set:
-                children_of.setdefault(parent, []).append(branch)
-                in_degree[branch] += 1
+        parent = branches.get(branch, {}).get("parent")
+        if parent in branch_set and parent != branch:
+            children_of.setdefault(parent, []).append(branch)
+            in_degree[branch] += 1
 
-    queue = sorted([b for b in branches_list if in_degree[b] == 0])
+    # Always take the earliest ready branch in input order.
     result: list[str] = []
-
-    while queue:
-        current = queue.pop(0)
-        result.append(current)
-        for child in sorted(children_of.get(current, [])):
+    done: set[str] = set()
+    while len(result) < len(branches_list):
+        ready = next((b for b in branches_list if b not in done and in_degree[b] == 0), None)
+        if ready is None:
+            # A cycle: append the rest as given.
+            result.extend(b for b in branches_list if b not in done)
+            break
+        done.add(ready)
+        result.append(ready)
+        for child in children_of.get(ready, []):
             in_degree[child] -= 1
-            if in_degree[child] == 0:
-                queue.append(child)
-
-    if len(result) != len(branches_list):
-        missing = set(branches_list) - set(result)
-        result.extend(sorted(missing))
-
     return result
 
 

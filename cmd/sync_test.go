@@ -128,3 +128,73 @@ func TestSyncAbortsWhenRootIsBehindOrigin(t *testing.T) {
 		t.Fatalf("expected to return to feature/b, on %s", cur)
 	}
 }
+
+// gx sync with explicit branches that have no stack metadata used to sort
+// them by name, so "main" came last: main was rebased onto feature-b and
+// force-pushed. The branches now keep the order given, and a trunk is never
+// rebased.
+func TestSyncExplicitBranchesNeverRebaseTheTrunk(t *testing.T) {
+	work, origin := newOriginRepo(t)
+	gitT(t, work, "checkout", "--quiet", "-b", "feature-a")
+	commitFile(t, work, "fa.txt")
+	gitT(t, work, "checkout", "--quiet", "-b", "feature-b")
+	commitFile(t, work, "fb.txt")
+	gitT(t, work, "push", "--quiet", "origin", "feature-a", "feature-b")
+	gitT(t, work, "checkout", "--quiet", "main")
+	commitFile(t, work, "m2.txt")
+	gitT(t, work, "push", "--quiet", "origin", "main")
+	mainBefore := gitT(t, work, "rev-parse", "main")
+
+	for _, args := range [][]string{
+		{"sync", "--no-fetch", "main", "feature-a", "feature-b"},
+		{"sync", "--no-fetch", "feature-a", "main", "feature-b"},
+	} {
+		if err := runGx(t, work, args...); err != nil {
+			t.Fatalf("gx %v: %v", args, err)
+		}
+		if got := gitT(t, work, "rev-parse", "main"); got != mainBefore {
+			t.Fatalf("gx %v moved main", args)
+		}
+		if got := gitT(t, origin, "rev-parse", "main"); got != mainBefore {
+			t.Fatalf("gx %v pushed main", args)
+		}
+		if got := subjects(t, work, "main..feature-b"); got != "add fb.txt,add fa.txt" {
+			t.Fatalf("feature-b = %q", got)
+		}
+	}
+
+	// Metadata that records main under a feature branch is refused too.
+	writeStack(t, work, map[string]string{"main": "feature-a"})
+	err := runGx(t, work, "sync", "--no-fetch")
+	if err == nil || !strings.Contains(err.Error(), "trunk") {
+		t.Fatalf("expected the trunk to be refused, got %v", err)
+	}
+	if got := gitT(t, work, "rev-parse", "main"); got != mainBefore {
+		t.Fatal("sync moved main")
+	}
+}
+
+// gx sync main B, with B stacked on A, rebased B straight onto main and
+// dropped A's commits from it. A is now included.
+func TestSyncExplicitBranchesIncludeASkippedParent(t *testing.T) {
+	work, _ := newOriginRepo(t)
+	gitT(t, work, "checkout", "--quiet", "-b", "A")
+	commitFile(t, work, "a.txt")
+	gitT(t, work, "checkout", "--quiet", "-b", "B")
+	commitFile(t, work, "b.txt")
+	writeStack(t, work, map[string]string{"A": "main", "B": "A"})
+	gitT(t, work, "push", "--quiet", "origin", "A", "B")
+	gitT(t, work, "checkout", "--quiet", "main")
+	commitFile(t, work, "m2.txt")
+	gitT(t, work, "push", "--quiet", "origin", "main")
+
+	if err := runGx(t, work, "sync", "--no-fetch", "main", "B"); err != nil {
+		t.Fatal(err)
+	}
+	if got := subjects(t, work, "main..B"); got != "add b.txt,add a.txt" {
+		t.Fatalf("B = %q", got)
+	}
+	if err := runGx(t, work, "sync", "--no-fetch", "B", "A"); err == nil {
+		t.Fatal("expected gx sync B A to be refused: B is stacked on A")
+	}
+}

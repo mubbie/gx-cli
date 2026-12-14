@@ -156,7 +156,14 @@ func runSync(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("no branches specified. Use --stack or provide branch names")
 		}
 	} else {
-		chain = stack.TopoSortWith(cfg, args)
+		var added []string
+		chain, added, err = explicitChain(cfg, args)
+		if err != nil {
+			return err
+		}
+		for _, b := range added {
+			ui.PrintInfo(fmt.Sprintf("Including %s: a branch in this sync is stacked on it.", b))
+		}
 	}
 
 	for _, b := range chain {
@@ -168,6 +175,9 @@ func runSync(cmd *cobra.Command, args []string) error {
 	if len(chain) < 2 {
 		ui.PrintInfo("Need at least 2 branches (root + 1 child) to sync.")
 		return nil
+	}
+	if err := checkTrunkNotRebased(cfg, chain); err != nil {
+		return err
 	}
 
 	root := chain[0]
@@ -622,6 +632,88 @@ func chainParents(cfg *stack.Config, chain []string) []string {
 		pos[b] = i
 	}
 	return parents
+}
+
+// trunkNames returns the branches sync must never rebase or force-push:
+// the configured trunk, the repository's detected head branch, and main and
+// master.
+func trunkNames(cfg *stack.Config) map[string]bool {
+	names := map[string]bool{"main": true, "master": true}
+	if cfg.Meta.MainBranch != "" {
+		names[cfg.Meta.MainBranch] = true
+	}
+	if h := git.HeadBranch(); h != "" {
+		names[h] = true
+	}
+	return names
+}
+
+// checkTrunkNotRebased refuses a plan that would rebase and force-push a
+// trunk branch: only chain[0] stays where it is.
+func checkTrunkNotRebased(cfg *stack.Config, chain []string) error {
+	trunks := trunkNames(cfg)
+	for _, b := range chain[1:] {
+		if trunks[b] {
+			return fmt.Errorf("refusing to sync: %s is a trunk branch and would be rebased onto %s. A trunk can only be the first branch of a sync", b, chain[indexOf(chain, b)-1])
+		}
+	}
+	return nil
+}
+
+// explicitChain turns the branches given on the command line into the chain
+// to sync. The first branch is the root (or the trunk, when it is listed),
+// and it is never rebased. Duplicates are dropped, and a tracked branch whose
+// stack parent was left out is preceded by that parent (returned in added),
+// so its commits aren't dropped. A branch stacked on something outside the
+// sync entirely is refused, as is an order that would rebase the root.
+func explicitChain(cfg *stack.Config, args []string) (chain, added []string, err error) {
+	var list []string
+	member := make(map[string]bool, len(args))
+	for _, b := range args {
+		if !member[b] {
+			member[b] = true
+			list = append(list, b)
+		}
+	}
+	root := list[0]
+	trunks := trunkNames(cfg)
+	for _, b := range list {
+		if trunks[b] {
+			root = b
+			break
+		}
+	}
+	ordered := []string{root}
+	for _, b := range list {
+		if b == root {
+			continue
+		}
+		// Walk up the recorded parents until one is part of the sync.
+		var missing []string
+		seen := map[string]bool{b: true}
+		p := cfg.ParentOf(b)
+		for p != "" && !member[p] && !seen[p] {
+			seen[p] = true
+			missing = append(missing, p)
+			p = cfg.ParentOf(p)
+		}
+		if len(missing) > 0 && !member[p] {
+			return nil, nil, fmt.Errorf("%s is stacked on %s, which is not part of this sync. List %s too, or move %s first with gx retarget %s %s", b, missing[0], missing[0], b, b, root)
+		}
+		for j := len(missing) - 1; j >= 0; j-- {
+			if !member[missing[j]] {
+				member[missing[j]] = true
+				added = append(added, missing[j])
+				ordered = append(ordered, missing[j])
+			}
+		}
+		ordered = append(ordered, b)
+	}
+	chain = stack.TopoSortWith(cfg, ordered)
+	if chain[0] != root {
+		return nil, nil, fmt.Errorf("%s is listed first, but it is stacked on %s, which is also listed. Put %s first", root, cfg.ParentOf(root), chain[0])
+	}
+	return chain, added, nil
 }
 
 func autoDetectChain(cfg *stack.Config) []string {

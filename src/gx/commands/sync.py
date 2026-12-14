@@ -33,6 +33,7 @@ from gx.utils.git import (
     get_current_branch,
     get_git_dir,
     get_git_version,
+    get_head_branch,
     get_local_branch_heads,
     integrated_remote_tips,
     is_clean_working_tree,
@@ -530,7 +531,13 @@ def sync(
             print_info("No stack detected for the current branch.")
             raise typer.Exit(0)
     elif branches:
-        chain = topo_sort(list(branches))
+        try:
+            chain, added = _explicit_chain(config, list(branches))
+        except GitError as exc:
+            print_error(str(exc))
+            raise typer.Exit(1) from exc
+        for branch in added:
+            print_info(f"Including {branch}: a branch in this sync is stacked on it.")
     else:
         chain = _auto_detect_chain()
         if not chain:
@@ -549,6 +556,10 @@ def sync(
     if len(chain) < 2:
         print_info("Need at least 2 branches (root + 1 child) to sync.")
         raise typer.Exit(0)
+    problem = _trunk_rebased(config, chain)
+    if problem:
+        print_error(problem)
+        raise typer.Exit(1)
 
     root = chain[0]
     sync_branches = chain[1:]
@@ -647,6 +658,76 @@ def sync(
     if not success:
         _sync_stopped(config, state)
     _finish_sync(config, state)
+
+
+def _trunk_names(config: dict) -> set[str]:
+    """Branches sync must never rebase or force-push.
+
+    That is the configured trunk, the detected head branch, main and master.
+    """
+    names = {"main", "master", get_head_branch()}
+    configured = config.get("metadata", {}).get("main_branch")
+    if configured:
+        names.add(configured)
+    return names
+
+
+def _trunk_rebased(config: dict, chain: list[str]) -> str:
+    """Why this plan would rebase and force-push a trunk branch, or "". Only chain[0] stays where it is."""
+    trunks = _trunk_names(config)
+    for i in range(1, len(chain)):
+        if chain[i] in trunks:
+            return (
+                f"Refusing to sync: {chain[i]} is a trunk branch and would be rebased onto {chain[i - 1]}. "
+                "A trunk can only be the first branch of a sync."
+            )
+    return ""
+
+
+def _explicit_chain(config: dict, args: list[str]) -> tuple[list[str], list[str]]:
+    """Turn the branches given on the command line into the chain to sync, plus the branches it added.
+
+    The first branch is the root (or the trunk, when it is listed), and it is
+    never rebased. Duplicates are dropped, and a tracked branch whose stack
+    parent was left out is preceded by that parent, so its commits aren't
+    dropped. A branch stacked on something outside the sync entirely is
+    refused (GitError), as is an order that would rebase the root.
+    """
+    listed = list(dict.fromkeys(args))
+    member = set(listed)
+    trunks = _trunk_names(config)
+    root = next((b for b in listed if b in trunks), listed[0])
+    ordered = [root]
+    added: list[str] = []
+    for branch in listed:
+        if branch == root:
+            continue
+        # Walk up the recorded parents until one is part of the sync.
+        missing: list[str] = []
+        seen = {branch}
+        parent = get_parent_config(config, branch)
+        while parent and parent not in member and parent not in seen:
+            seen.add(parent)
+            missing.append(parent)
+            parent = get_parent_config(config, parent)
+        if missing and parent not in member:
+            raise GitError(
+                f"{branch} is stacked on {missing[0]}, which is not part of this sync. "
+                f"List {missing[0]} too, or move {branch} first with gx retarget {branch} {root}"
+            )
+        for name in reversed(missing):
+            if name not in member:
+                member.add(name)
+                added.append(name)
+                ordered.append(name)
+        ordered.append(branch)
+    chain = topo_sort(ordered, config)
+    if chain[0] != root:
+        raise GitError(
+            f"{root} is listed first, but it is stacked on {get_parent_config(config, root)}, "
+            f"which is also listed. Put {chain[0]} first"
+        )
+    return chain, added
 
 
 def _auto_detect_chain() -> list[str]:

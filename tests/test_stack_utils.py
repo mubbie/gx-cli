@@ -244,3 +244,14 @@ def test_cycle_from():
     config = {"branches": {"A": {"parent": "B"}, "B": {"parent": "A"}, "C": {"parent": "A"}, "D": {"parent": "main"}}}
     assert cycle_from(config, "C") == ["A", "B", "A"]
     assert cycle_from(config, "D") is None
+
+
+def test_topo_sort_keeps_argument_order_for_unrelated_branches():
+    # Sorting by name put "main" after the feature branches, so gx sync
+    # rebased main onto a feature branch.
+    from gx.utils.stack import topo_sort
+
+    config = {"branches": {"B": {"parent": "A", "parent_head": ""}}, "metadata": {}}
+    assert topo_sort(["main", "feature-a", "feature-b"], config) == ["main", "feature-a", "feature-b"]
+    assert topo_sort(["main", "B", "A"], config) == ["main", "A", "B"]
+    assert topo_sort(["zeta", "B", "alpha", "A"], config) == ["zeta", "alpha", "A", "B"]

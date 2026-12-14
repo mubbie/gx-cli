@@ -1,69 +1,51 @@
 package stack
 
-import "sort"
-
 // TopoSortWith sorts branches so parents always come before children,
-// using an already-loaded config to avoid redundant Load calls.
+// using an already-loaded config to avoid redundant Load calls. Branches
+// that don't depend on each other keep the order they were given in, so a
+// chain like "main feature-a feature-b" without stack metadata stays as
+// written instead of being sorted by name.
 func TopoSortWith(cfg *Config, branches []string) []string {
-	branchSet := make(map[string]bool)
+	branchSet := make(map[string]bool, len(branches))
 	for _, b := range branches {
 		branchSet[b] = true
 	}
-
-	childrenOf := make(map[string][]string)
-	inDegree := make(map[string]int)
+	inDegree := make(map[string]int, len(branches))
+	childrenOf := make(map[string][]string, len(branches))
 	for _, b := range branches {
-		childrenOf[b] = nil
-		inDegree[b] = 0
-	}
-
-	for _, b := range branches {
-		if meta, ok := cfg.Branches[b]; ok {
-			if branchSet[meta.Parent] {
-				childrenOf[meta.Parent] = append(childrenOf[meta.Parent], b)
-				inDegree[b]++
-			}
+		if meta, ok := cfg.Branches[b]; ok && branchSet[meta.Parent] && meta.Parent != b {
+			childrenOf[meta.Parent] = append(childrenOf[meta.Parent], b)
+			inDegree[b]++
 		}
 	}
 
-	// Kahn's algorithm
-	var queue []string
-	for _, b := range branches {
-		if inDegree[b] == 0 {
-			queue = append(queue, b)
-		}
-	}
-	sort.Strings(queue)
-
-	var result []string
-	for len(queue) > 0 {
-		current := queue[0]
-		queue = queue[1:]
-		result = append(result, current)
-
-		children := childrenOf[current]
-		sort.Strings(children)
-		for _, child := range children {
-			inDegree[child]--
-			if inDegree[child] == 0 {
-				queue = append(queue, child)
-			}
-		}
-	}
-
-	// Append any unresolved (cycle) branches
-	if len(result) < len(branches) {
-		resolved := make(map[string]bool)
-		for _, b := range result {
-			resolved[b] = true
-		}
+	// Kahn's algorithm, always taking the earliest ready branch in input order.
+	result := make([]string, 0, len(branches))
+	done := make(map[string]bool, len(branches))
+	for len(result) < len(branches) {
+		next := ""
 		for _, b := range branches {
-			if !resolved[b] {
-				result = append(result, b)
+			if !done[b] && inDegree[b] == 0 {
+				next = b
+				break
 			}
 		}
+		if next == "" {
+			// A cycle: append the rest as given.
+			for _, b := range branches {
+				if !done[b] {
+					done[b] = true
+					result = append(result, b)
+				}
+			}
+			break
+		}
+		done[next] = true
+		result = append(result, next)
+		for _, child := range childrenOf[next] {
+			inDegree[child]--
+		}
 	}
-
 	return result
 }
 

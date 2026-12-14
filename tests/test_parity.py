@@ -324,6 +324,110 @@ def test_sync_explicit_branches(tmp_path):
     both(tmp_path, linear_stack, ["sync", "main", "A", "B"])
 
 
+def untracked_chain(r: Repo) -> None:
+    r.branch("feature-a", "main", "fa1")
+    r.branch("feature-b", "feature-a", "fb1")
+    r.push("feature-a", "feature-b")
+    r.git("checkout", "-q", "main")
+    r.commit("m2")
+    r.push("main")
+    r.git("checkout", "-q", "feature-b")
+
+
+def test_sync_explicit_untracked_branches_keep_their_order(tmp_path):
+    # Sorted by name, "main" came after the feature branches: sync rebased
+    # main onto feature-b and force-pushed it.
+    main_before: dict[str, str] = {}
+
+    def setup(r: Repo) -> None:
+        untracked_chain(r)
+        main_before[str(r.base)] = r.git("rev-parse", "refs/heads/main")
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch", "main", "feature-a", "feature-b"])
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert r.git("rev-parse", "refs/heads/main") == main_before[str(r.base)]
+        assert r.git("rev-parse", "refs/heads/main", cwd=r.origin) == main_before[str(r.base)]
+        assert r.subjects("feature-b", "main") == ["fb1", "fa1"]
+        assert "Syncing stack: main -> feature-a -> feature-b" in res.out
+
+
+def test_sync_explicit_branches_with_the_trunk_listed_later(tmp_path):
+    go, py = both(tmp_path, untracked_chain, ["sync", "--no-fetch", "feature-a", "main", "feature-b"])
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert "Syncing stack: main -> feature-a -> feature-b" in res.out
+        assert res.repo.subjects("main") == ["m2", "base"]
+
+
+def test_sync_explicit_branches_fills_in_a_skipped_parent(tmp_path):
+    # gx sync main B used to rebase B straight onto main from A's tip,
+    # dropping A's commits from B (or, sorted by name, rebase main onto B).
+    go, py = both(tmp_path, linear_stack, ["sync", "--no-fetch", "main", "B"])
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert "Including A" in res.out
+        assert r.subjects("B", "main") == ["b1", "a1"]
+        assert r.subjects("A", "main") == ["a1"]
+        assert r.subjects("main") == ["m2", "base"]
+        assert r.git("rev-parse", "B", cwd=r.origin) == r.git("rev-parse", "B")
+
+
+def test_sync_explicit_branches_drops_duplicates(tmp_path):
+    go, py = both(tmp_path, linear_stack, ["sync", "--no-fetch", "main", "main"])
+    for res in (go, py):
+        assert "disappeared" not in res.out, res.out
+        assert "Need at least 2 branches" in res.out
+    go, py = both(tmp_path / "again", linear_stack, ["sync", "--no-fetch", "main", "A", "A", "B"])
+    assert go.code == 0, go.out
+    assert go.repo.subjects("B", "main") == ["b1", "a1"]
+
+
+@pytest.mark.parametrize("args", [
+    ["B", "A"],               # the first branch listed is stacked on another listed one
+    ["main", "X"],            # X sits on a branch outside the sync
+])
+def test_sync_explicit_branches_refuses_orders_that_move_the_root(tmp_path, args):
+    refs_before: dict[str, str] = {}
+
+    def setup(r: Repo) -> None:
+        linear_stack(r)
+        r.branch("develop", "main", "d1")
+        r.branch("Y", "develop", "y1")
+        r.branch("X", "Y", "x1")
+        r.stack({"A": "main", "B": "A", "Y": "develop", "X": "Y"})
+        r.git("checkout", "-q", "B")
+        refs_before[str(r.base)] = r.snapshot()["refs"]
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch", *args])
+    for res in (go, py):
+        assert res.code != 0
+        assert res.snap["refs"] == refs_before[str(res.repo.base)], res.out
+
+
+def test_sync_never_rebases_the_trunk(tmp_path):
+    # A stack.json that records main under a feature branch must not get main
+    # rebased and force-pushed.
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.git("checkout", "-q", "main")
+        r.stack({"A": "main"})
+        r.write(".git/gx/stack.json", json.dumps({
+            "branches": {"main": {"parent": "A", "parent_head": r.git("rev-parse", "A")}},
+            "metadata": {"main_branch": "main"},
+        }))
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch"])
+    for res in (go, py):
+        r = res.repo
+        assert res.code != 0
+        assert "trunk" in res.out
+        assert r.subjects("main") == ["base"]
+        assert r.git("rev-parse", "main", cwd=r.origin) == r.git("rev-parse", "main")
+
+
 # ---------------------------------------------------------------------------
 # stack / navigation / parent
 # ---------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 package stack
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -42,5 +43,25 @@ func TestTopoSort(t *testing.T) {
 	}
 	if indexOf("feature/b") > indexOf("feature/c") {
 		t.Error("feature/b should come before feature/c")
+	}
+}
+
+// Branches with no recorded relationship keep the order they were given in.
+// Sorting them by name put "main" after "feature-a" and "feature-b", so
+// gx sync rebased main onto a feature branch.
+func TestTopoSortKeepsArgumentOrderForUnrelatedBranches(t *testing.T) {
+	cfg := &Config{Branches: map[string]*BranchMeta{
+		"B": {Parent: "A"},
+	}}
+	cases := []struct{ in, want []string }{
+		{[]string{"main", "feature-a", "feature-b"}, []string{"main", "feature-a", "feature-b"}},
+		{[]string{"main", "B", "A"}, []string{"main", "A", "B"}},
+		{[]string{"zeta", "B", "alpha", "A"}, []string{"zeta", "alpha", "A", "B"}},
+	}
+	for _, c := range cases {
+		got := TopoSortWith(cfg, c.in)
+		if strings.Join(got, " ") != strings.Join(c.want, " ") {
+			t.Errorf("TopoSortWith(%v) = %v, want %v", c.in, got, c.want)
+		}
 	}
 }
