@@ -52,12 +52,16 @@ func ResolveBranches(pattern string) []string {
 }
 
 // MergedBranches returns a set of branches merged into the given branch.
+//
+// It uses --format so the "* " (current) and "+ " (checked out in another
+// worktree) markers of the default output never leak into branch names.
 func MergedBranches(into string) map[string]bool {
-	out := RunUnchecked("branch", "--merged", into)
+	out := RunUnchecked("branch", "--merged", into, "--format=%(refname:short)")
 	set := make(map[string]bool)
 	for _, line := range strings.Split(out, "\n") {
-		name := strings.TrimSpace(strings.TrimLeft(line, "* "))
-		if name != "" {
+		name := strings.TrimSpace(line)
+		// Skip blank lines and pseudo-entries like "(HEAD detached at abc123)".
+		if name != "" && !strings.HasPrefix(name, "(") {
 			set[name] = true
 		}
 	}

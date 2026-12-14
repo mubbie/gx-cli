@@ -44,6 +44,9 @@ func runStack(cmd *cobra.Command, args []string) error {
 		ui.PrintWarning("You have uncommitted changes. They will carry over to the new branch.")
 	}
 
+	if _, err := stack.Load(); err != nil {
+		return err
+	}
 	if _, err := git.Run("checkout", "-b", newBranch, parentBranch); err != nil {
 		ui.PrintError(fmt.Sprintf("Failed to create branch: %s", err))
 		return nil

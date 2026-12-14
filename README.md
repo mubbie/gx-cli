@@ -73,7 +73,7 @@ See the **[full documentation](https://gx.mubbie.dev)** for detailed usage, flag
 1. Fork the repo
 2. Create a feature branch (`gx stack feature/my-thing main`)
 3. Make your changes
-4. Run `go build && go vet ./...`
+4. Run `go build ./... && go vet ./... && go test ./...` (and `python -m pytest tests/` if you changed the Python version)
 5. Open a PR
 
 ## License

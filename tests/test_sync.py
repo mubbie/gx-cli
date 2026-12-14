@@ -77,3 +77,91 @@ def test_sync_no_stack(git_repo):
     result = runner.invoke(app, ["sync", "--stack"])
     assert result.exit_code == 0
     assert "Need at least" in result.output or "No stack" in result.output
+
+
+def _clone_pair(tmp_path):
+    """Bare origin plus two clones; returns (local, other)."""
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    run_git(["init", "-b", "main"], cwd=seed)
+    run_git(["config", "user.name", "Test User"], cwd=seed)
+    run_git(["config", "user.email", "test@example.com"], cwd=seed)
+    (seed / "README.md").write_text("# Test\n")
+    run_git(["add", "README.md"], cwd=seed)
+    run_git(["commit", "-m", "Initial commit"], cwd=seed)
+    bare = tmp_path / "origin.git"
+    run_git(["clone", "--bare", str(seed), str(bare)], cwd=tmp_path)
+    clones = []
+    for name in ("local", "other"):
+        d = tmp_path / name
+        run_git(["clone", str(bare), str(d)], cwd=tmp_path)
+        run_git(["config", "user.name", "Test User"], cwd=d)
+        run_git(["config", "user.email", "test@example.com"], cwd=d)
+        clones.append(d)
+    return clones[0], clones[1]
+
+
+def test_sync_aborts_when_root_behind_origin(tmp_path):
+    """Regression for issue #4: never rebase onto a stale local root."""
+    local, other = _clone_pair(tmp_path)
+
+    run_git(["checkout", "-b", "feature/b"], cwd=local)
+    (local / "b.py").write_text("# B\n")
+    run_git(["add", "b.py"], cwd=local)
+    run_git(["commit", "-m", "Add B"], cwd=local)
+    main_head = run_git(["rev-parse", "main"], cwd=local).stdout.strip()
+    gx_dir = local / ".git" / "gx"
+    gx_dir.mkdir(parents=True, exist_ok=True)
+    (gx_dir / "stack.json").write_text(json.dumps({
+        "branches": {"feature/b": {"parent": "main", "parent_head": main_head}},
+        "metadata": {"main_branch": "main"},
+    }))
+
+    # Parent PR merges on origin; local has not fetched.
+    (other / "merged.py").write_text("# merged\n")
+    run_git(["add", "merged.py"], cwd=other)
+    run_git(["commit", "-m", "Merged parent"], cwd=other)
+    run_git(["push", "origin", "main"], cwd=other)
+
+    os.chdir(local)
+    before = run_git(["rev-parse", "feature/b"], cwd=local).stdout.strip()
+    result = runner.invoke(app, ["sync"])
+    assert result.exit_code == 1
+    assert "behind origin/main" in result.output
+    assert run_git(["rev-parse", "feature/b"], cwd=local).stdout.strip() == before
+    assert run_git(["ls-remote", "--exit-code", "origin", "feature/b"], cwd=local).returncode != 0
+
+    # Once main is updated, sync includes the merged commit.
+    run_git(["fetch", "origin", "main:main"], cwd=local)
+    result = runner.invoke(app, ["sync"])
+    assert result.exit_code == 0, result.output
+    assert run_git(["merge-base", "--is-ancestor", "origin/main", "feature/b"], cwd=local).returncode == 0
+
+
+def test_sync_dry_run_reports_stale_root(tmp_path):
+    local, other = _clone_pair(tmp_path)
+    run_git(["checkout", "-b", "feature/b"], cwd=local)
+    gx_dir = local / ".git" / "gx"
+    gx_dir.mkdir(parents=True, exist_ok=True)
+    (gx_dir / "stack.json").write_text(json.dumps({
+        "branches": {"feature/b": {"parent": "main", "parent_head": ""}},
+        "metadata": {"main_branch": "main"},
+    }))
+    (other / "x.py").write_text("x\n")
+    run_git(["add", "x.py"], cwd=other)
+    run_git(["commit", "-m", "x"], cwd=other)
+    run_git(["push", "origin", "main"], cwd=other)
+    run_git(["fetch", "origin"], cwd=local)  # origin/main known, local main stale
+
+    os.chdir(local)
+    result = runner.invoke(app, ["sync", "--dry-run"])
+    assert result.exit_code == 0
+    assert "Would abort" in result.output
+
+
+def test_sync_without_push_remote_fails(stacked_repo, monkeypatch):
+    monkeypatch.chdir(stacked_repo)
+    result = runner.invoke(app, ["sync", "--stack"])
+    assert result.exit_code == 1
+    assert "Failed to push" in result.output
+    assert "Stack sync complete" not in result.output

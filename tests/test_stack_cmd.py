@@ -62,3 +62,17 @@ def test_stack_records_relationship(git_repo):
     from gx.utils.stack import get_parent
 
     assert get_parent("feature/tracked") == "main"
+
+
+@pytest.mark.parametrize("invalid", [b"{", b"null", b'{"branches":{"work":null}}', b"\xff"])
+def test_stack_preserves_corrupt_config(git_repo, monkeypatch, invalid):
+    monkeypatch.chdir(git_repo)
+    path = git_repo / ".git" / "gx" / "stack.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(invalid)
+    for args in [["stack", "feature/new", "main"], ["init", "--force"]]:
+        result = runner.invoke(app, args)
+        assert result.exit_code == 1
+        assert "Repair stack.json" in result.output
+        assert path.read_bytes() == invalid
+        assert not run_git(["branch", "--list", "feature/new"], cwd=git_repo).stdout

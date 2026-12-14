@@ -47,18 +47,18 @@ type undoState struct {
 }
 
 func detectUndoState() *undoState {
-	root, err := git.RepoRoot()
+	gitDir, err := git.GitDir()
 	if err != nil {
 		return nil
 	}
 
 	// Priority 1: Merge conflict
-	if git.FileExists(filepath.Join(root, ".git", git.MergeHeadPath)) {
+	if git.FileExists(filepath.Join(gitDir, git.MergeHeadPath)) {
 		return &undoState{undoMergeConflict, "merge conflict in progress", "git merge --abort", "Abort the merge. Returns to pre-merge state."}
 	}
 
 	// Priority 2: Rebase
-	if git.DirExists(filepath.Join(root, ".git", git.RebaseMergePath)) || git.DirExists(filepath.Join(root, ".git", git.RebaseApplyPath)) {
+	if git.DirExists(filepath.Join(gitDir, git.RebaseMergePath)) || git.DirExists(filepath.Join(gitDir, git.RebaseApplyPath)) {
 		return &undoState{undoRebase, "rebase in progress", "git rebase --abort", "Abort the rebase. Returns to pre-rebase state."}
 	}
 
@@ -249,11 +249,12 @@ type undoEntry struct {
 }
 
 func undoHistoryPath() string {
-	root, err := git.RepoRoot()
+	// Undo history tracks HEAD movements, which are per-worktree.
+	gitDir, err := git.GitDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(root, ".git", "gx", "undo_history.json")
+	return filepath.Join(gitDir, "gx", "undo_history.json")
 }
 
 func loadUndoHistory() []undoEntry {

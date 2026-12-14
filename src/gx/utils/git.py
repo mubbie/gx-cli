@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from datetime import datetime, timezone
 
@@ -50,14 +51,13 @@ def get_current_branch(cwd: str | None = None) -> str:
 
 def get_head_branch(cwd: str | None = None) -> str:
     """Detect the repo's HEAD branch (main, master, develop, etc.)."""
-    # Strategy 1: check remote HEAD
-    try:
-        output = run_git(["remote", "show", "origin"], cwd=cwd, check=False)
-        for line in output.splitlines():
-            if "HEAD branch:" in line:
-                return line.split("HEAD branch:")[-1].strip()
-    except GitError:
-        pass
+    # Strategy 1: local symbolic ref for origin's HEAD. This avoids
+    # `git remote show origin`, which contacts the remote on every call.
+    ref = run_git(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], cwd=cwd, check=False)
+    if ref.startswith("refs/remotes/origin/"):
+        name = ref[len("refs/remotes/origin/"):]
+        if name and branch_exists(name, cwd=cwd):
+            return name
 
     # Strategy 2: check common branch names
     for name in ("main", "master", "develop"):
@@ -77,6 +77,68 @@ def get_head_branch(cwd: str | None = None) -> str:
 
 def get_repo_root(cwd: str | None = None) -> str:
     return run_git(["rev-parse", "--show-toplevel"], cwd=cwd)
+
+
+def get_git_dir(cwd: str | None = None) -> str:
+    """Absolute path of the current worktree's git dir.
+
+    This is <root>/.git in a normal clone, but in a linked worktree or a
+    submodule .git is a file, so per-worktree state (MERGE_HEAD,
+    rebase-merge/, ...) must be looked up here instead.
+    """
+    return run_git(["rev-parse", "--absolute-git-dir"], cwd=cwd)
+
+
+def get_common_dir(cwd: str | None = None) -> str:
+    """Absolute path of the git dir shared by all worktrees of the repo."""
+    out = run_git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=cwd, check=False)
+    if out and os.path.isabs(out):
+        return out
+    # Git < 2.31 has no --path-format; the result may be relative to cwd.
+    out = run_git(["rev-parse", "--git-common-dir"], cwd=cwd)
+    return os.path.normpath(os.path.join(cwd or os.getcwd(), out))
+
+
+def get_branch_upstream(branch: str, cwd: str | None = None) -> tuple[str, str] | None:
+    """Return (remote, remote_branch) for a local branch, or None.
+
+    Uses the branch's tracking config, falling back to origin/<branch> when
+    that remote-tracking ref exists.
+    """
+    remote = run_git(["config", "--get", f"branch.{branch}.remote"], cwd=cwd, check=False)
+    merge = run_git(["config", "--get", f"branch.{branch}.merge"], cwd=cwd, check=False)
+    if remote and remote != "." and merge.startswith("refs/heads/"):
+        return remote, merge[len("refs/heads/"):]
+    ref = run_git(["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"], cwd=cwd, check=False)
+    if ref:
+        return "origin", branch
+    return None
+
+
+def check_upstream(branch: str, fetch: bool = True, cwd: str | None = None) -> dict:
+    """Compare a local branch with its remote counterpart.
+
+    Returns {"ref": "origin/main" or "", "behind": int, "fetch_error": str or ""}.
+    With fetch=True the remote branch is fetched first so a stale
+    remote-tracking ref does not hide new upstream commits.
+    """
+    status = {"ref": "", "behind": 0, "fetch_error": ""}
+    upstream = get_branch_upstream(branch, cwd=cwd)
+    if upstream is None:
+        return status
+    remote, remote_branch = upstream
+    if fetch:
+        try:
+            run_git(["fetch", "--quiet", remote, remote_branch], cwd=cwd)
+        except GitError as e:
+            status["fetch_error"] = str(e)
+    ref = f"refs/remotes/{remote}/{remote_branch}"
+    if not run_git(["rev-parse", "--verify", "--quiet", ref], cwd=cwd, check=False):
+        return status
+    status["ref"] = f"{remote}/{remote_branch}"
+    out = run_git(["rev-list", "--count", f"refs/heads/{branch}..{ref}"], cwd=cwd, check=False)
+    status["behind"] = int(out) if out.isdigit() else 0
+    return status
 
 
 def is_clean_working_tree(cwd: str | None = None) -> bool:
@@ -115,6 +177,20 @@ def branch_exists(name: str, remote: bool = False, cwd: str | None = None) -> bo
     else:
         result = run_git(["branch", "--list", name], cwd=cwd, check=False)
     return len(result.strip()) > 0
+
+
+def get_merged_branches(into: str, cwd: str | None = None) -> set[str]:
+    """Return local branches merged into `into`.
+
+    Uses --format so the "* " (current) and "+ " (checked out in another
+    worktree) markers of the default output never leak into branch names.
+    """
+    output = run_git(["branch", "--merged", into, "--format=%(refname:short)"], cwd=cwd, check=False)
+    return {
+        name.strip()
+        for name in output.splitlines()
+        if name.strip() and not name.strip().startswith("(")
+    }
 
 
 def get_merge_base(branch_a: str, branch_b: str, cwd: str | None = None) -> str:

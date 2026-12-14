@@ -33,11 +33,13 @@ type Config struct {
 
 // configDir returns the path to .git/gx/.
 func configDir() (string, error) {
-	root, err := git.RepoRoot()
+	// Use the common git dir so linked worktrees share one stack config
+	// (and so it works at all when .git is a file rather than a directory).
+	dir, err := git.CommonDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(root, ".git", "gx"), nil
+	return filepath.Join(dir, "gx"), nil
 }
 
 // configPath returns the path to .git/gx/stack.json.
@@ -77,17 +79,26 @@ func Load() (*Config, error) {
 
 	// Migrate legacy {"relationships": {"child": "parent"}} format
 	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err == nil {
-		if _, hasRel := raw["relationships"]; hasRel {
-			if _, hasBranches := raw["branches"]; !hasBranches {
-				var relationships map[string]string
-				if err := json.Unmarshal(raw["relationships"], &relationships); err == nil {
-					cfg.Branches = make(map[string]*BranchMeta, len(relationships))
-					for child, parent := range relationships {
-						cfg.Branches[child] = &BranchMeta{Parent: parent, ParentHead: ""}
-					}
-				}
-			}
+	if err := json.Unmarshal(data, &raw); err != nil || raw == nil {
+		return nil, fmt.Errorf("corrupt stack.json: expected a JSON object")
+	}
+	for _, key := range []string{"branches", "relationships", "metadata"} {
+		if string(raw[key]) == "null" {
+			return nil, fmt.Errorf("corrupt stack.json: null %s", key)
+		}
+	}
+	if legacy, ok := raw["relationships"]; ok && raw["branches"] == nil {
+		var relationships map[string]string
+		if err := json.Unmarshal(legacy, &relationships); err != nil {
+			return nil, fmt.Errorf("corrupt stack.json: %w", err)
+		}
+		for child, parent := range relationships {
+			cfg.Branches[child] = &BranchMeta{Parent: parent}
+		}
+	}
+	for child, meta := range cfg.Branches {
+		if meta == nil || meta.Parent == "" {
+			return nil, fmt.Errorf("corrupt stack.json: invalid parent for %s", child)
 		}
 	}
 	if cfg.Meta.MainBranch == "" {

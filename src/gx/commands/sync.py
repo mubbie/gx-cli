@@ -19,6 +19,7 @@ from gx.utils.display import (
 )
 from gx.utils.git import (
     GitError,
+    check_upstream,
     ensure_git_repo,
     get_current_branch,
     get_git_version,
@@ -154,16 +155,43 @@ def _handle_rebase_failure(stderr: str, remaining: list[str]) -> None:
     console.print("  Sync stopped. Downstream branches were not updated.")
 
 
-def _push_branches(branches: list[str]) -> None:
+def _root_is_fresh(root: str, fetch: bool) -> bool:
+    """Refuse to sync onto a root branch that is behind its remote.
+
+    Rebasing onto a stale local root would "succeed" without picking up
+    commits that already landed upstream (e.g. a merged parent PR); see
+    issue #4.
+    """
+    status = check_upstream(root, fetch=fetch)
+    if status["fetch_error"]:
+        print_warning(f"Could not fetch the latest {root}; using the last-known remote state.")
+    behind = int(status["behind"])
+    if behind == 0:
+        return True
+    plural = "s" if behind != 1 else ""
+    print_error(
+        f"{root} is {behind} commit{plural} behind {status['ref']}. "
+        f"Syncing now would rebase onto a stale {root}."
+    )
+    console.print()
+    console.print("  Update it first, then re-run gx sync:")
+    console.print(f"    git checkout {root} && git pull --ff-only")
+    return False
+
+
+def _push_branches(branches: list[str]) -> bool:
     """Push branches with --force-with-lease."""
     console.print()
     console.print("  Pushing updated branches...")
+    pushed = True
     for branch in branches:
         try:
             run_git(["push", "--force-with-lease", "origin", branch])
             print_success(f"Pushed {branch}")
         except GitError as e:
+            pushed = False
             print_warning(f"Failed to push {branch}: {e}")
+    return pushed
 
 
 def sync(
@@ -172,6 +200,9 @@ def sync(
         False, "--stack", help="Auto-detect and sync the current branch's full stack."
     ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show what would happen."),
+    no_fetch: bool = typer.Option(
+        False, "--no-fetch", help="Don't fetch the root branch's remote before checking it is up to date."
+    ),
 ) -> None:
     """Rebase and push a chain of stacked branches in sequence."""
     try:
@@ -231,12 +262,24 @@ def sync(
         actions.append(
             f"Push {', '.join(sync_branches)} with --force-with-lease"
         )
+        # Dry run never touches the network: compare against the last-known remote ref.
+        status = check_upstream(root, fetch=False)
+        if status["behind"]:
+            behind = int(status["behind"])
+            actions.append("")
+            actions.append(
+                f"Would abort: {root} is {behind} commit{'s' if behind != 1 else ''} behind {status['ref']}"
+            )
         print_dry_run(actions)
         return
 
     # Check for uncommitted changes
     if not is_clean_working_tree():
         print_warning("You have uncommitted changes. Stash or commit them before syncing.")
+        raise typer.Exit(1)
+
+    # Make sure we are not about to rebase onto a stale root (issue #4)
+    if not _root_is_fresh(root, fetch=not no_fetch):
         raise typer.Exit(1)
 
     # Confirm for long chains
@@ -252,25 +295,29 @@ def sync(
         print_info("Git < 2.38 detected. Using --onto fallback.")
         success = _sync_with_onto(chain)
 
-    if success:
+    if not success:
+        raise typer.Exit(1)
+
+    try:
         # Update parent_head for each synced branch
         for i, branch in enumerate(sync_branches):
             parent = chain[i]
+            new_head = run_git(["rev-parse", parent])
+            update_parent_head(branch, new_head)
+        if not _push_branches(sync_branches):
+            raise typer.Exit(1)
+    except (GitError, OSError) as exc:
+        print_error(str(exc))
+        raise typer.Exit(1) from exc
+    finally:
+        if original_branch:
             try:
-                new_head = run_git(["rev-parse", parent])
-                update_parent_head(branch, new_head)
-            except GitError:
-                pass
-        _push_branches(sync_branches)
-        console.print()
-        print_success(f"Stack sync complete. {len(sync_branches)} branches updated.")
-
-    # Return to original branch
-    if original_branch:
-        try:
-            run_git(["checkout", original_branch])
-        except GitError:
-            pass
+                run_git(["checkout", original_branch])
+            except GitError as exc:
+                print_error(f"Failed to restore {original_branch}: {exc}")
+                raise typer.Exit(1) from exc
+    console.print()
+    print_success(f"Stack sync complete. {len(sync_branches)} branches updated.")
 
 
 def _auto_detect_chain() -> list[str]:

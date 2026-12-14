@@ -22,8 +22,7 @@ func init() {
 
 func runInit(cmd *cobra.Command, args []string) error {
 	if err := git.EnsureRepo(); err != nil {
-		ui.PrintError(err.Error())
-		return nil
+		return err
 	}
 
 	trunk, _ := cmd.Flags().GetString("trunk")
@@ -32,8 +31,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 	if stack.ConfigExists() && !force {
 		cfg, err := stack.Load()
 		if err != nil {
-			ui.PrintError(err.Error())
-			return nil
+			return err
 		}
 		fmt.Println()
 		ui.PrintInfo("gx is already initialized.")
@@ -56,11 +54,13 @@ func runInit(cmd *cobra.Command, args []string) error {
 
 	if force && stack.ConfigExists() {
 		ui.PrintWarning("Re-initializing gx. Existing branch relationships will be preserved.")
-		cfg, _ := stack.Load()
+		cfg, err := stack.Load()
+		if err != nil {
+			return err
+		}
 		cfg.Meta.MainBranch = trunk
 		if err := cfg.Save(); err != nil {
-			ui.PrintError(err.Error())
-			return nil
+			return err
 		}
 		fmt.Println()
 		ui.PrintSuccess(fmt.Sprintf("Re-initialized gx with trunk branch: %s", trunk))
@@ -72,8 +72,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 		Meta:     stack.Metadata{MainBranch: trunk},
 	}
 	if err := cfg.Save(); err != nil {
-		ui.PrintError(err.Error())
-		return nil
+		return err
 	}
 
 	fmt.Println()

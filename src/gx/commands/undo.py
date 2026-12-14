@@ -24,9 +24,9 @@ from gx.utils.display import (
 from gx.utils.git import (
     GitError,
     ensure_git_repo,
+    get_git_dir,
     get_last_commit,
     get_reflog_entries,
-    get_repo_root,
     is_clean_working_tree,
     run_git,
     time_ago,
@@ -34,11 +34,12 @@ from gx.utils.git import (
 
 
 def _history_path() -> Path:
+    # Undo history tracks HEAD movements, which are per-worktree.
     try:
-        root = get_repo_root()
+        git_dir = get_git_dir()
     except GitError:
         return Path(".git/gx/undo_history.json")
-    return Path(root) / ".git" / "gx" / "undo_history.json"
+    return Path(git_dir) / "gx" / "undo_history.json"
 
 
 def _load_history() -> list[dict]:
@@ -83,12 +84,12 @@ def _add_history_entry(
 def _detect_state() -> dict | None:
     """Detect the most recent undoable action using priority-based state inspection."""
     try:
-        root = get_repo_root()
+        git_dir = get_git_dir()
     except GitError:
         return None
 
     # Priority 1: Active merge conflict
-    if os.path.exists(os.path.join(root, ".git", "MERGE_HEAD")):
+    if os.path.exists(os.path.join(git_dir, "MERGE_HEAD")):
         return {
             "type": "merge_conflict",
             "description": "merge conflict in progress",
@@ -97,8 +98,8 @@ def _detect_state() -> dict | None:
         }
 
     # Priority 2: Rebase in progress
-    rebase_merge = os.path.join(root, ".git", "rebase-merge")
-    rebase_apply = os.path.join(root, ".git", "rebase-apply")
+    rebase_merge = os.path.join(git_dir, "rebase-merge")
+    rebase_apply = os.path.join(git_dir, "rebase-apply")
     if os.path.isdir(rebase_merge) or os.path.isdir(rebase_apply):
         return {
             "type": "rebase",

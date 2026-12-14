@@ -11,9 +11,9 @@ from gx.utils.git import (
     GitError,
     ensure_git_repo,
     get_current_branch,
+    get_git_dir,
     get_head_branch,
     get_last_commit,
-    get_repo_root,
     get_stash_count,
     run_git,
     time_ago,
@@ -141,15 +141,15 @@ def context() -> None:
 
     # Check for active operations
     try:
-        root = get_repo_root()
+        git_dir = get_git_dir()
     except GitError:
-        root = ""
+        git_dir = ""
 
-    if root:
-        merge_head = os.path.join(root, ".git", "MERGE_HEAD")
-        rebase_merge = os.path.join(root, ".git", "rebase-merge")
-        rebase_apply = os.path.join(root, ".git", "rebase-apply")
-        cherry_pick = os.path.join(root, ".git", "CHERRY_PICK_HEAD")
+    if git_dir:
+        merge_head = os.path.join(git_dir, "MERGE_HEAD")
+        rebase_merge = os.path.join(git_dir, "rebase-merge")
+        rebase_apply = os.path.join(git_dir, "rebase-apply")
+        cherry_pick = os.path.join(git_dir, "CHERRY_PICK_HEAD")
 
         if os.path.exists(merge_head):
             console.print()

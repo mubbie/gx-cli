@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+import typer
+
 from gx.utils.git import (
     GitError,
     branch_exists,
+    get_common_dir,
     get_current_branch,
     get_head_branch,
-    get_repo_root,
+    get_merged_branches,
     run_git,
 )
 
@@ -52,11 +56,13 @@ class BranchStack:
 # ---------------------------------------------------------------------------
 
 def _config_path() -> Path:
+    # The common git dir is shared by all linked worktrees (and is a real
+    # directory even when <worktree>/.git is a file).
     try:
-        root = get_repo_root()
+        git_dir = get_common_dir()
     except GitError:
         return Path(".git/gx/stack.json")
-    return Path(root) / ".git" / "gx" / "stack.json"
+    return Path(git_dir) / "gx" / "stack.json"
 
 
 def _migrate_config(data: dict) -> dict:
@@ -77,18 +83,29 @@ def _migrate_config(data: dict) -> dict:
 def load_stack_config() -> dict:
     """Load .git/gx/stack.json. Returns empty config if missing."""
     path = _config_path()
-    if not path.exists():
-        return {"branches": {}, "metadata": {"main_branch": get_head_branch()}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("metadata", {}), dict):
+            raise ValueError("expected an object with optional metadata")
+        for key in ("branches", "relationships"):
+            entries = data.get(key, {})
+            if not isinstance(entries, dict):
+                raise ValueError(f"invalid {key}")
+            for child, entry in entries.items():
+                parent = entry.get("parent") if key == "branches" and isinstance(entry, dict) else entry
+                if not isinstance(parent, str) or not parent or (key == "branches" and not isinstance(entry, dict)):
+                    raise ValueError(f"invalid parent for {child}")
         data = _migrate_config(data)
         if "branches" not in data:
             data["branches"] = {}
         if "metadata" not in data:
             data["metadata"] = {"main_branch": get_head_branch()}
         return dict(data)
-    except (json.JSONDecodeError, OSError):
+    except FileNotFoundError:
         return {"branches": {}, "metadata": {"main_branch": get_head_branch()}}
+    except (ValueError, OSError) as exc:
+        typer.echo(f"Cannot read {path}: {exc}. Repair stack.json before continuing.", err=True)
+        raise typer.Exit(1) from exc
 
 
 def save_stack_config(config: dict) -> None:
@@ -97,7 +114,10 @@ def save_stack_config(config: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     config.setdefault("metadata", {})
     config["metadata"]["last_updated"] = datetime.now(timezone.utc).isoformat()
-    path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    # Atomic write: a crash mid-write must not leave a truncated config.
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def record_relationship(child: str, parent: str) -> None:
@@ -344,9 +364,7 @@ def build_branch_stack() -> BranchStack:
         except (GitError, ValueError):
             pass
         try:
-            merged_out = run_git(["branch", "--merged", parent_name], check=False)
-            merged_names = [b.strip().lstrip("* ") for b in merged_out.splitlines()]
-            if child_name in merged_names:
+            if child_name in get_merged_branches(parent_name):
                 nodes[child_name].is_merged = True
         except GitError:
             pass
