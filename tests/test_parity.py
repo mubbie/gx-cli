@@ -1008,6 +1008,30 @@ def test_nuke_glob(tmp_path):
     assert "refs/heads/keep" in go.snap["refs"]
 
 
+def test_nuke_glob_matches_like_go(tmp_path):
+    # Go added remote-only branches to a glob that already matched local ones,
+    # and Python's * also matched across a /.
+    def setup(r: Repo) -> None:
+        r.branch("tmp/one", "main", "t1")
+        r.branch("tmp/deep/two", "main", "t2")
+        r.branch("tmp/remote", "main", "t3")
+        r.git("push", "-q", "origin", "refs/heads/tmp/remote:refs/heads/tmp/remote")
+        r.git("checkout", "-q", "main")
+        r.git("branch", "-D", "tmp/remote")
+
+    go, py = both(tmp_path, setup, ["nuke", "tmp/*", "--yes"], stdin="y\n")
+    for res in (go, py):
+        refs = res.snap["refs"]
+        assert "refs/heads/tmp/one" not in refs, res.out
+        assert "refs/heads/tmp/deep/two" in refs, res.out
+        assert "refs/remotes/origin/tmp/remote" in refs, res.out
+
+    # With nothing local left to match, the glob falls back to origin/.
+    go, py = again(go, py, ["nuke", "tmp/r*", "--yes"], stdin="y\n")
+    for res in (go, py):
+        assert "refs/remotes/origin/tmp/remote" not in res.snap["refs"], res.out
+
+
 def test_nuke_option_like_name_is_not_passed_to_git(tmp_path):
     go, _ = both(tmp_path, lambda r: None, ["nuke", "--yes", "--", "--all"])
     assert go.code != 0

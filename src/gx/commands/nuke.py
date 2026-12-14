@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import fnmatch
+import re
 from typing import Optional
 
 import typer
@@ -77,18 +77,74 @@ def _get_branch_info(branch: str) -> dict:
     return info
 
 
-def _resolve_branches(pattern: str) -> list[str]:
-    """Resolve a branch pattern (exact or glob) to branch names."""
-    all_branches = _get_local_branches()
+def _glob_regex(pattern: str) -> re.Pattern[str] | None:
+    """Translate a glob the way Go's filepath.Match reads it: * and ? never
+    match a /, [^...] negates a class, and a backslash escapes. None for a
+    malformed pattern, which matches nothing."""
+    out = []
+    i, n = 0, len(pattern)
+    while i < n:
+        c = pattern[i]
+        i += 1
+        if c == "*":
+            out.append("[^/]*")
+        elif c == "?":
+            out.append("[^/]")
+        elif c == "\\":
+            if i >= n:
+                return None
+            out.append(re.escape(pattern[i]))
+            i += 1
+        elif c == "[":
+            negate = i < n and pattern[i] == "^"
+            if negate:
+                i += 1
+            items = []
+            while True:
+                if i >= n:
+                    return None
+                if pattern[i] == "]" and items:
+                    i += 1
+                    break
+                lo, i = _class_char(pattern, i)
+                if lo is None:
+                    return None
+                if i < n and pattern[i] == "-":
+                    hi, i = _class_char(pattern, i + 1)
+                    if hi is None or hi < lo:
+                        return None
+                    items.append(f"{re.escape(lo)}-{re.escape(hi)}")
+                else:
+                    items.append(re.escape(lo))
+            out.append(("[^" if negate else "[") + "".join(items) + "]")
+        else:
+            out.append(re.escape(c))
+    return re.compile("".join(out), re.DOTALL)
 
-    # Check for exact match first
-    if pattern in all_branches:
+
+def _class_char(pattern: str, i: int) -> tuple[str | None, int]:
+    if i >= len(pattern) or pattern[i] in "-]":
+        return None, i
+    if pattern[i] == "\\":
+        i += 1
+        if i >= len(pattern):
+            return None, i
+    return pattern[i], i + 1
+
+
+def _match(pattern: str, names: list[str]) -> list[str]:
+    if pattern in names:
         return [pattern]
+    rx = _glob_regex(pattern)
+    if rx is None:
+        return []
+    return [name for name in names if rx.fullmatch(name)]
 
-    # Try glob matching
-    matches = fnmatch.filter(all_branches, pattern)
 
-    # Also check remote branches if no local matches
+def _resolve_branches(pattern: str) -> list[str]:
+    """Resolve a branch name or glob pattern to branch names: local branches
+    first, branches that exist only on origin when nothing local matches."""
+    matches = _match(pattern, _get_local_branches())
     if not matches:
         try:
             remote_output = run_git(["for-each-ref", "--format=%(refname)", "refs/remotes/origin/"])
@@ -98,7 +154,7 @@ def _resolve_branches(pattern: str) -> list[str]:
                 for ref in remote_output.splitlines()
                 if ref.startswith(prefix) and ref != prefix + "HEAD"
             ]
-            matches = fnmatch.filter(remote_branches, pattern)
+            matches = _match(pattern, remote_branches)
         except GitError:
             pass
 

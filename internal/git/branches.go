@@ -5,44 +5,31 @@ import (
 	"strings"
 )
 
-// ResolveBranches resolves a branch name or glob pattern to matching branch names.
+// ResolveBranches resolves a branch name or glob pattern to matching branch
+// names. Local branches are tried first; branches that exist only on origin
+// are tried when nothing local matches. A * or ? never matches a /.
 func ResolveBranches(pattern string) []string {
 	// Full ref names: %(refname:short) turns a branch into "heads/<name>"
 	// when a tag has the same name.
-	out := RunUnchecked("for-each-ref", "--format=%(refname)", "refs/heads/")
-	seen := make(map[string]bool)
-	var all []string
-	for _, ref := range strings.Split(out, "\n") {
-		b, ok := strings.CutPrefix(strings.TrimSpace(ref), "refs/heads/")
-		if ok && b != "" {
-			all = append(all, b)
-			seen[b] = true
-		}
+	if m := matchRefs(pattern, "refs/heads/"); len(m) > 0 {
+		return m
 	}
+	return matchRefs(pattern, "refs/remotes/origin/")
+}
 
-	// Also check remote-only branches
-	remoteOut := RunUnchecked("for-each-ref", "--format=%(refname)", "refs/remotes/origin/")
-	for _, ref := range strings.Split(remoteOut, "\n") {
-		name, ok := strings.CutPrefix(strings.TrimSpace(ref), "refs/remotes/origin/")
-		if !ok || name == "" || name == "HEAD" || seen[name] {
+func matchRefs(pattern, prefix string) []string {
+	out := RunUnchecked("for-each-ref", "--format=%(refname)", prefix)
+	var matches []string
+	for _, ref := range strings.Split(out, "\n") {
+		name, ok := strings.CutPrefix(strings.TrimSpace(ref), prefix)
+		if !ok || name == "" || (prefix == "refs/remotes/origin/" && name == "HEAD") {
 			continue
 		}
-		all = append(all, name)
-		seen[name] = true
-	}
-
-	// Exact match
-	for _, b := range all {
-		if b == pattern {
-			return []string{b}
+		if name == pattern {
+			return []string{name}
 		}
-	}
-
-	// Glob match
-	var matches []string
-	for _, b := range all {
-		if matched, _ := filepath.Match(pattern, b); matched {
-			matches = append(matches, b)
+		if matched, _ := filepath.Match(pattern, name); matched {
+			matches = append(matches, name)
 		}
 	}
 	return matches
