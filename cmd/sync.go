@@ -487,15 +487,71 @@ func verifySynced(state *syncState, i int) error {
 	return nil
 }
 
+// reportUnexpected stops a sync whose rebase finished but left a branch
+// somewhere unexpected. It puts every branch it rewrote and hasn't pushed
+// back where it was before the sync, and returns to the starting branch.
 func reportUnexpected(state *syncState, err error) {
 	ui.PrintError("Sync stopped: " + err.Error() + ". Nothing more was pushed.")
-	fmt.Println("  The branches were at these commits before the sync; to put one back:")
-	for _, b := range state.Chain[1:] {
-		fmt.Printf("    git branch -f %s %s\n", b, state.OldHeads[b])
-	}
-	fmt.Println("  (use git reset --keep <commit> for the branch you are on)")
 	clearSyncState()
 	state.failed = true
+	restored, left := restoreOldHeads(state)
+	state.forget()
+	if len(restored) > 0 {
+		fmt.Printf("  Put %s back where %s before the sync.\n", strings.Join(restored, ", "), wasWere(len(restored)))
+	}
+	if len(left) > 0 {
+		fmt.Println("  These branches could not be put back; to do it by hand:")
+		for _, b := range left {
+			fmt.Printf("    git branch -f %s %s\n", b, state.OldHeads[b])
+		}
+		fmt.Println("  (use git reset --keep <commit> for the branch you are on)")
+	}
+	if err := restoreOriginal(state); err != nil {
+		ui.PrintWarning(err.Error())
+	}
+}
+
+func wasWere(n int) string {
+	if n == 1 {
+		return "it was"
+	}
+	return "they were"
+}
+
+// restoreOldHeads moves each chain branch that the sync rewrote but didn't
+// push back to its pre-sync commit. Each move is a compare-and-swap against
+// the commit the branch is on now, so nothing changed by someone else is
+// overwritten. It returns the branches it moved and those it couldn't.
+func restoreOldHeads(state *syncState) (restored, left []string) {
+	if git.RebaseInProgress() {
+		for _, b := range state.Chain[1:] {
+			left = append(left, b)
+		}
+		return nil, left
+	}
+	heads := git.LocalBranchHeads()
+	current, _ := git.CurrentBranch()
+	for _, b := range state.Chain[1:] {
+		old, now := state.OldHeads[b], heads[b]
+		if now == old || contains(state.Pushed, b) {
+			continue
+		}
+		var err error
+		switch {
+		case now == "":
+			err = fmt.Errorf("branch %s no longer exists", b)
+		case b == current:
+			_, err = git.Run("reset", "--quiet", "--keep", old)
+		default:
+			_, err = git.Run("update-ref", "-m", "gx sync: put back after a failed sync", "refs/heads/"+b, old, now)
+		}
+		if err != nil {
+			left = append(left, b)
+		} else {
+			restored = append(restored, b)
+		}
+	}
+	return restored, left
 }
 
 // updateRefsBlocker returns why a single `git rebase --update-refs` can't
@@ -522,8 +578,24 @@ func updateRefsBlocker(cfg *stack.Config, state *syncState, heads map[string]str
 	}
 	tip := heads[chain[len(chain)-1]]
 	inRange := make(map[string]bool)
-	for _, c := range strings.Fields(git.RunUnchecked("rev-list", fork+".."+tip)) {
-		inRange[c] = true
+	merges := false
+	for _, line := range strings.Split(git.RunUnchecked("rev-list", "--parents", fork+".."+tip), "\n") {
+		if f := strings.Fields(line); len(f) > 0 {
+			inRange[f[0]] = true
+			merges = merges || len(f) > 2
+		}
+	}
+	// A rebase flattens merges, and a child that merged its parent would
+	// have its own commits moved into the parent.
+	if merges {
+		return "the stack contains merge commits"
+	}
+	// --update-refs only moves branches whose tip it replays: a branch with
+	// no commits of its own would stay behind.
+	for _, b := range chain[1 : len(chain)-1] {
+		if !inRange[heads[b]] {
+			return fmt.Sprintf("%s has no commits of its own", b)
+		}
 	}
 	moving := make(map[string]bool, len(chain))
 	for _, b := range chain[1:] {

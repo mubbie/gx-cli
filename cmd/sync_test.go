@@ -198,3 +198,46 @@ func TestSyncExplicitBranchesIncludeASkippedParent(t *testing.T) {
 		t.Fatal("expected gx sync B A to be refused: B is stacked on A")
 	}
 }
+
+// --update-refs only moves branches whose tips it replays. A middle branch
+// with no commits of its own stayed behind, and a child that had merged its
+// parent got its own commit moved into the parent. Both now use --onto.
+func TestSyncFallsBackToOntoForEmptyBranchesAndMerges(t *testing.T) {
+	work, _ := newOriginRepo(t)
+	gitT(t, work, "checkout", "--quiet", "-b", "A")
+	gitT(t, work, "checkout", "--quiet", "-b", "B")
+	commitFile(t, work, "b.txt")
+	writeStack(t, work, map[string]string{"A": "main", "B": "A"})
+	gitT(t, work, "push", "--quiet", "origin", "A", "B")
+	gitT(t, work, "checkout", "--quiet", "main")
+	commitFile(t, work, "m2.txt")
+	gitT(t, work, "push", "--quiet", "origin", "main")
+	gitT(t, work, "checkout", "--quiet", "B")
+	if err := runGx(t, work, "sync", "--no-fetch"); err != nil {
+		t.Fatal(err)
+	}
+	if gitT(t, work, "rev-parse", "A") != gitT(t, work, "rev-parse", "main") {
+		t.Fatal("A was left behind")
+	}
+
+	gitT(t, work, "checkout", "--quiet", "A")
+	commitFile(t, work, "a2.txt")
+	gitT(t, work, "checkout", "--quiet", "B")
+	gitT(t, work, "merge", "--quiet", "--no-ff", "-m", "merge A into B", "A")
+	commitFile(t, work, "b2.txt")
+	writeStack(t, work, map[string]string{"A": "main", "B": "A"})
+	gitT(t, work, "push", "--quiet", "--force", "origin", "A", "B")
+	gitT(t, work, "checkout", "--quiet", "main")
+	commitFile(t, work, "m3.txt")
+	gitT(t, work, "push", "--quiet", "origin", "main")
+	gitT(t, work, "checkout", "--quiet", "B")
+	if err := runGx(t, work, "sync", "--no-fetch"); err != nil {
+		t.Fatal(err)
+	}
+	if got := subjects(t, work, "main..A"); got != "add a2.txt" {
+		t.Fatalf("A = %q", got)
+	}
+	if got := subjects(t, work, "A..B"); got != "add b2.txt,add b.txt" {
+		t.Fatalf("B = %q", got)
+	}
+}

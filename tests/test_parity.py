@@ -432,6 +432,77 @@ def test_sync_never_rebases_the_trunk(tmp_path):
         assert r.git("rev-parse", "main", cwd=r.origin) == r.git("rev-parse", "main")
 
 
+def test_sync_with_an_empty_middle_branch(tmp_path):
+    # --update-refs never moves a branch with no commits of its own, so B was
+    # rebased, A stayed behind and the sync stopped half-way.
+    def setup(r: Repo) -> None:
+        r.branch("A", "main")
+        r.branch("B", "A", "b1")
+        r.stack({"A": "main", "B": "A"})
+        r.push("A", "B")
+        r.git("checkout", "-q", "main")
+        r.commit("m2")
+        r.push("main")
+        r.git("checkout", "-q", "B")
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch"])
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert "A has no commits of its own" in res.out
+        assert r.git("rev-parse", "A") == r.git("rev-parse", "main")
+        assert r.subjects("B", "main") == ["b1"]
+
+
+def test_sync_when_a_child_merged_its_parent(tmp_path):
+    # --update-refs flattened B's merge of A and moved B's commit b1 into A.
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.branch("B", "A", "b1")
+        r.stack({"A": "main", "B": "A"})
+        r.git("checkout", "-q", "A")
+        r.commit("a2")
+        r.git("checkout", "-q", "B")
+        r.git("merge", "-q", "--no-ff", "-m", "merge A into B", "A")
+        r.commit("b2")
+        r.push("A", "B")
+        r.git("checkout", "-q", "main")
+        r.commit("m2")
+        r.push("main")
+        r.git("checkout", "-q", "B")
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch"])
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert "merge commits" in res.out
+        assert r.subjects("A", "main") == ["a2", "a1"]
+        assert r.subjects("B", "A") == ["b2", "b1"]
+
+
+def test_sync_puts_branches_back_when_a_rebase_ends_up_wrong(tmp_path):
+    # A post-rewrite hook adds a commit, so A ends up with more commits than
+    # its own: the sync stops before pushing and restores every branch.
+    heads: dict[str, str] = {}
+
+    def setup(r: Repo) -> None:
+        linear_stack(r)
+        hook = r.work / ".git" / "hooks" / "post-rewrite"
+        hook.write_text("#!/bin/sh\n[ -f .git/hooked ] && exit 0\ntouch .git/hooked\ngit commit -q --allow-empty -m extra\n")
+        hook.chmod(0o755)
+        heads[str(r.base)] = r.git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/")
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch"])
+    for res in (go, py):
+        r = res.repo
+        assert res.code != 0, res.out
+        assert "back where they were before the sync" in res.out, res.out
+        assert r.git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/") == heads[str(r.base)]
+        assert r.git("rev-parse", "A", cwd=r.origin) == r.git("rev-parse", "refs/remotes/origin/A")
+        assert res.snap["head"] == "refs/heads/B"
+        assert res.snap["status"] == ""
+
+
 # ---------------------------------------------------------------------------
 # stack / navigation / parent
 # ---------------------------------------------------------------------------

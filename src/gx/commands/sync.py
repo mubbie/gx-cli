@@ -176,13 +176,61 @@ def _verify_synced(state: SyncState, i: int) -> str | None:
 
 
 def _report_unexpected(state: SyncState, problem: str) -> None:
+    """Stop a sync whose rebase finished but left a branch somewhere unexpected.
+
+    Every branch it rewrote and hasn't pushed is put back where it was before
+    the sync, and the starting branch is checked out again.
+    """
     print_error(f"Sync stopped: {problem}. Nothing more was pushed.")
-    console.print("  The branches were at these commits before the sync; to put one back:")
-    for branch in state.chain[1:]:
-        console.print(f"    git branch -f {branch} {state.old_heads[branch]}", markup=False, highlight=False)
-    console.print("  (use git reset --keep <commit> for the branch you are on)")
     _clear_state()
     state.failed = True
+    restored, left = _restore_old_heads(state)
+    state.forget()
+    if restored:
+        was = "it was" if len(restored) == 1 else "they were"
+        console.print(f"  Put {', '.join(restored)} back where {was} before the sync.", markup=False, highlight=False)
+    if left:
+        console.print("  These branches could not be put back; to do it by hand:")
+        for branch in left:
+            console.print(f"    git branch -f {branch} {state.old_heads[branch]}", markup=False, highlight=False)
+        console.print("  (use git reset --keep <commit> for the branch you are on)")
+    try:
+        _restore_original(state)
+    except typer.Exit:
+        pass
+
+
+def _restore_old_heads(state: SyncState) -> tuple[list[str], list[str]]:
+    """Move each chain branch the sync rewrote but didn't push back to its pre-sync commit.
+
+    Each move is a compare-and-swap against the commit the branch is on now,
+    so nothing changed by someone else is overwritten. Returns the branches
+    moved and those that couldn't be.
+    """
+    if rebase_in_progress():
+        return [], list(state.chain[1:])
+    heads = get_local_branch_heads()
+    try:
+        current = get_current_branch()
+    except GitError:
+        current = ""
+    restored: list[str] = []
+    left: list[str] = []
+    for branch in state.chain[1:]:
+        old, now = state.old_heads[branch], heads.get(branch, "")
+        if now == old or branch in state.pushed:
+            continue
+        try:
+            if not now:
+                raise GitError(f"branch {branch} no longer exists")
+            if branch == current:
+                run_git(["reset", "--quiet", "--keep", old])
+            else:
+                run_git(["update-ref", "-m", "gx sync: put back after a failed sync", f"refs/heads/{branch}", old, now])
+            restored.append(branch)
+        except GitError:
+            left.append(branch)
+    return restored, left
 
 
 def _update_refs_blocker(config: dict, state: SyncState, heads: dict[str, str]) -> str:
@@ -204,7 +252,17 @@ def _update_refs_blocker(config: dict, state: SyncState, heads: dict[str, str]) 
     if not fork:
         return "no common history"
     tip = heads[chain[-1]]
-    in_range = set(run_git(["rev-list", f"{fork}..{tip}"], check=False).split())
+    lines = [line.split() for line in run_git(["rev-list", "--parents", f"{fork}..{tip}"], check=False).splitlines()]
+    in_range = {f[0] for f in lines if f}
+    # A rebase flattens merges, and a child that merged its parent would have
+    # its own commits moved into the parent.
+    if any(len(f) > 2 for f in lines):
+        return "the stack contains merge commits"
+    # --update-refs only moves branches whose tip it replays: a branch with no
+    # commits of its own would stay behind.
+    for branch in chain[1:-1]:
+        if heads[branch] not in in_range:
+            return f"{branch} has no commits of its own"
     moving = set(chain[1:])
     for name in sorted(heads):
         if name not in moving and heads[name] in in_range:
