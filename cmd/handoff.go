@@ -64,6 +64,11 @@ func runHandoff(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	if !git.RefExists(base) {
+		ui.PrintError(fmt.Sprintf("Branch '%s' does not exist.", base))
+		return nil
+	}
+
 	// Gather commits
 	logOut := git.RunUnchecked("log", "--oneline", "--no-decorate", git.BranchRef(base)+"..HEAD")
 	var commits []handoffCommit

@@ -14,6 +14,7 @@ from gx.utils.git import (
     get_current_branch,
     get_head_branch,
     get_merge_base,
+    ref_exists,
     run_git,
     time_ago,
 )
@@ -82,6 +83,10 @@ def drift(
     if current == target_branch:
         print_info(f"You're on {target_branch}. Switch to a feature branch to see drift.")
         raise typer.Exit(0)
+
+    if not ref_exists(target_branch):
+        print_error(f"Branch '{target_branch}' does not exist.")
+        raise typer.Exit(1)
 
     try:
         ref = branch_ref(target_branch)

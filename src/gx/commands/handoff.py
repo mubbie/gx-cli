@@ -17,6 +17,7 @@ from gx.utils.git import (
     ensure_git_repo,
     get_current_branch,
     get_head_branch,
+    ref_exists,
     run_git,
 )
 from gx.utils.stack import get_parent
@@ -161,6 +162,10 @@ def handoff(
             is_stacked = True
         else:
             base = get_head_branch()
+
+    if not ref_exists(base):
+        print_error(f"Branch '{base}' does not exist.")
+        raise typer.Exit(1)
 
     # Gather
     data = _gather_data(base)

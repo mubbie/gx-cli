@@ -1318,6 +1318,32 @@ def test_view_and_drift_compare_against_the_branch_not_a_tag(tmp_path):
             assert "2 behind" not in res.out and "3 ahead" not in res.out, res.out
 
 
+def _trunk_without_main(r: Repo) -> None:
+    r.git("branch", "-m", "main", "trunk")
+    r.git("checkout", "-q", "-b", "feature")
+    r.commit("f1")
+
+
+@pytest.mark.parametrize("args, shown", [
+    (["context"], None),
+    (["drift"], "Branch 'main' does not exist."),
+    (["handoff"], "Branch 'main' does not exist."),
+    (["conflicts"], "Branch 'main' does not exist."),
+])
+def test_commands_when_the_fallback_trunk_does_not_exist(tmp_path, args, shown):
+    # With no main, master, develop or origin/HEAD the trunk falls back to
+    # "main". Go's context printed "vs main: 0 ahead, 0 behind"; drift said
+    # there was no common ancestor and handoff that there were no changes.
+    go, py = both(tmp_path, _trunk_without_main, args, with_origin=False)
+    for res in (go, py):
+        assert "vs main" not in res.out and "No changes" not in res.out, res.out
+        assert "No common ancestor" not in res.out, res.out
+        if shown:
+            assert res.code == 1 and shown in res.out, res.out
+        else:
+            assert res.code == 0 and "Branch:" in res.out, res.out
+
+
 def test_sync_with_locked_index_changes_nothing(tmp_path):
     """Another git process holds the index: sync stops without touching anything."""
     def setup(r: Repo) -> None:

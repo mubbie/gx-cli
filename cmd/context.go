@@ -59,8 +59,9 @@ func runContext(cmd *cobra.Command, args []string) error {
 		}
 
 		// vs HEAD branch
+		// The detected trunk falls back to "main", which may not exist.
 		headBranch := git.HeadBranch()
-		if branch != headBranch {
+		if branch != headBranch && git.LocalBranchExists(headBranch) {
 			ahead, behind := git.AheadBehind("refs/heads/"+branch, git.BranchRef(headBranch))
 			aheadStr := ui.AddStyle.Render(fmt.Sprintf("%d ahead", ahead))
 			behindStr := ui.DelStyle.Render(fmt.Sprintf("%d behind", behind))

@@ -61,6 +61,11 @@ func runDrift(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
+	if !git.RefExists(target) {
+		ui.PrintError(fmt.Sprintf("Branch '%s' does not exist.", target))
+		return nil
+	}
+
 	ref := git.BranchRef(target)
 	mb, err := git.MergeBase("HEAD", ref)
 	if err != nil {

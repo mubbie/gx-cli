@@ -18,6 +18,7 @@ from gx.utils.git import (
     get_last_commit,
     get_stash_count,
     get_upstream_ref,
+    local_branch_exists,
     run_git,
     time_ago,
 )
@@ -73,8 +74,9 @@ def context() -> None:
             pass
 
         # vs HEAD branch
+        # The detected trunk falls back to "main", which may not exist.
         head_branch = get_head_branch()
-        if branch != head_branch:
+        if branch != head_branch and local_branch_exists(head_branch):
             try:
                 ab = run_git(
                     ["rev-list", "--left-right", "--count", f"refs/heads/{branch}...{branch_ref(head_branch)}"]
