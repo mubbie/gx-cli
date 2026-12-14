@@ -81,7 +81,7 @@ def _glob_regex(pattern: str) -> re.Pattern[str] | None:
     """Translate a glob the way Go's filepath.Match reads it: * and ? never
     match a /, [^...] negates a class, and a backslash escapes. None for a
     malformed pattern, which matches nothing."""
-    out = []
+    out: list[str] = []
     i, n = 0, len(pattern)
     while i < n:
         c = pattern[i]
@@ -99,7 +99,7 @@ def _glob_regex(pattern: str) -> re.Pattern[str] | None:
             negate = i < n and pattern[i] == "^"
             if negate:
                 i += 1
-            items = []
+            items: list[str] = []
             while True:
                 if i >= n:
                     return None
