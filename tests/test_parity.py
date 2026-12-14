@@ -1211,6 +1211,18 @@ def test_sweep_deletes_merged_branch_named_like_a_tag(tmp_path):
     assert "refs/heads/done" not in go.snap["refs"]
 
 
+def test_bottom_on_a_stack_with_an_untracked_root(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("X", "main", "x1")
+        r.branch("A", "X", "a1")
+        r.branch("B", "A", "b1")
+        r.stack({"A": "X", "B": "A"})
+
+    go, _ = both(tmp_path, setup, ["bottom"])
+    assert go.code == 0, go.out
+    assert go.snap["head"] == "refs/heads/A"
+
+
 # ---------------------------------------------------------------------------
 # non-interactive git
 # ---------------------------------------------------------------------------
