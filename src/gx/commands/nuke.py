@@ -21,6 +21,7 @@ from gx.utils.git import (
     ensure_git_repo,
     get_current_branch,
     get_head_branch,
+    get_merged_branches,
     run_git,
     time_ago,
 )
@@ -41,9 +42,7 @@ def _get_branch_info(branch: str) -> dict:
     # Check if merged into HEAD branch
     try:
         head = get_head_branch()
-        merged_output = run_git(["branch", "--merged", head], check=False)
-        merged_branches = [b.strip().lstrip("* ") for b in merged_output.splitlines()]
-        info["merged"] = branch in merged_branches
+        info["merged"] = branch in get_merged_branches(head)
     except GitError:
         pass
 

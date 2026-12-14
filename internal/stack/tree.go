@@ -109,15 +109,7 @@ func BuildTree() *BranchStack {
 
 			// Cache merged branches per parent
 			if _, ok := mergedCache[meta.Parent]; !ok {
-				mergedSet := map[string]bool{}
-				out := git.RunUnchecked("branch", "--merged", meta.Parent)
-				for _, line := range strings.Split(out, "\n") {
-					name := strings.TrimSpace(strings.TrimLeft(line, "* "))
-					if name != "" {
-						mergedSet[name] = true
-					}
-				}
-				mergedCache[meta.Parent] = mergedSet
+				mergedCache[meta.Parent] = git.MergedBranches(meta.Parent)
 			}
 			if mergedCache[meta.Parent][childName] {
 				child.IsMerged = true

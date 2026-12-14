@@ -21,7 +21,7 @@ from gx.utils.git import (
     run_git,
     time_ago,
 )
-from gx.utils.stack import record_relationship
+from gx.utils.stack import load_stack_config, record_relationship
 
 
 def _is_valid_branch_name(name: str) -> bool:
@@ -145,6 +145,9 @@ def stack(
 
     if not is_clean_working_tree():
         print_warning("You have uncommitted changes. They will carry over to the new branch.")
+
+    # Refuse an unreadable stack before changing the working branch.
+    load_stack_config()
 
     # Create the branch
     try:

@@ -16,9 +16,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Build release binaries with the latest patched Go so shipped binaries
+      # pick up standard-library security fixes (go.mod only sets the minimum).
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: stable
+          check-latest: true
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6

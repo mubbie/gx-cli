@@ -6,12 +6,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Git state file paths (relative to .git/).
+// Git state file paths (relative to the worktree git dir, see GitDir).
 const (
 	MergeHeadPath      = "MERGE_HEAD"
 	RebaseMergePath    = "rebase-merge"
@@ -149,6 +150,37 @@ func RepoRoot() (string, error) {
 	return Run("rev-parse", "--show-toplevel")
 }
 
+// GitDir returns the absolute path of the current worktree's git directory.
+// In a normal clone this is <root>/.git; in a linked worktree or submodule,
+// where .git is a file, it is the directory that file points to. Per-worktree
+// state such as MERGE_HEAD and rebase-merge/ lives here.
+func GitDir() (string, error) {
+	return Run("rev-parse", "--absolute-git-dir")
+}
+
+// CommonDir returns the absolute path of the git directory shared by all
+// worktrees of the repository. Branch-level data (like the gx stack config)
+// belongs here so every worktree sees the same branches.
+func CommonDir() (string, error) {
+	out, err := Run("rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err == nil && filepath.IsAbs(out) {
+		return out, nil
+	}
+	// Git < 2.31 has no --path-format; the result may be relative to cwd.
+	out, err = Run("rev-parse", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(out) {
+		wd, werr := os.Getwd()
+		if werr != nil {
+			return "", werr
+		}
+		out = filepath.Join(wd, out)
+	}
+	return filepath.Clean(out), nil
+}
+
 // BranchExists checks if a local branch exists.
 func BranchExists(name string) bool {
 	_, err := Run("rev-parse", "--verify", name)
@@ -252,4 +284,59 @@ func TimeAgo(dateStr string) string {
 		}
 		return fmt.Sprintf("%d months ago", m)
 	}
+}
+
+// UpstreamStatus describes how a local branch compares with its remote counterpart.
+type UpstreamStatus struct {
+	// Ref is the remote-tracking ref compared against (e.g. "origin/main").
+	// Empty when the branch has no remote counterpart.
+	Ref string
+	// Behind is the number of commits on Ref that are not on the local branch.
+	Behind int
+	// FetchErr is set when a requested fetch failed; Behind then reflects the
+	// last-known state of Ref.
+	FetchErr error
+}
+
+// BranchUpstream returns the remote name and remote branch a local branch
+// tracks. Without tracking config it falls back to origin/<branch> when that
+// remote-tracking ref exists. ok is false when no remote counterpart can be
+// determined (e.g. a local-only branch).
+func BranchUpstream(branch string) (remote, remoteBranch string, ok bool) {
+	remote = RunUnchecked("config", "--get", "branch."+branch+".remote")
+	merge := RunUnchecked("config", "--get", "branch."+branch+".merge")
+	if remote != "" && remote != "." && strings.HasPrefix(merge, "refs/heads/") {
+		return remote, strings.TrimPrefix(merge, "refs/heads/"), true
+	}
+	if _, err := Run("rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+branch); err == nil {
+		return "origin", branch, true
+	}
+	return "", "", false
+}
+
+// CheckUpstream reports whether the local branch is behind its remote
+// counterpart. When fetch is true it first runs `git fetch <remote> <branch>`
+// so the comparison uses the remote's current state rather than a stale
+// remote-tracking ref.
+func CheckUpstream(branch string, fetch bool) UpstreamStatus {
+	var st UpstreamStatus
+	remote, remoteBranch, ok := BranchUpstream(branch)
+	if !ok {
+		return st
+	}
+	if fetch {
+		if _, err := Run("fetch", "--quiet", remote, remoteBranch); err != nil {
+			st.FetchErr = err
+		}
+	}
+	ref := "refs/remotes/" + remote + "/" + remoteBranch
+	if _, err := Run("rev-parse", "--verify", "--quiet", ref); err != nil {
+		return st
+	}
+	st.Ref = remote + "/" + remoteBranch
+	out, err := Run("rev-list", "--count", "refs/heads/"+branch+".."+ref)
+	if err == nil {
+		fmt.Sscanf(out, "%d", &st.Behind)
+	}
+	return st
 }

@@ -15,6 +15,7 @@ from gx.utils.git import (
     ensure_git_repo,
     get_current_branch,
     get_head_branch,
+    get_merged_branches,
     run_git,
     time_ago,
 )
@@ -22,8 +23,8 @@ from gx.utils.git import (
 
 def _get_merged_branches(head_branch: str) -> list[dict]:
     """Get branches fully merged into head_branch."""
-    output = run_git(["branch", "--merged", head_branch], check=False)
-    if not output:
+    merged = sorted(get_merged_branches(head_branch))
+    if not merged:
         return []
 
     current = ""
@@ -33,9 +34,8 @@ def _get_merged_branches(head_branch: str) -> list[dict]:
         pass
 
     branches = []
-    for line in output.splitlines():
-        name = line.strip().lstrip("* ")
-        if not name or name == head_branch or name == current:
+    for name in merged:
+        if name == head_branch or name == current:
             continue
         # Get merge date
         try:

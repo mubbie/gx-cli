@@ -201,3 +201,46 @@ func TestConfigExists(t *testing.T) {
 		t.Error("config should exist after save")
 	}
 }
+
+// Regression: in a linked worktree .git is a file, so the config must live in
+// the shared git dir instead of <worktree>/.git/gx.
+func TestSaveLoadInLinkedWorktree(t *testing.T) {
+	dir := setupStackRepo(t)
+	wt := filepath.Join(t.TempDir(), "wt")
+	if out, err := exec.Command("git", "-C", dir, "worktree", "add", "--quiet", "-b", "feat", wt).CombinedOutput(); err != nil {
+		t.Fatalf("worktree add: %s\n%s", err, out)
+	}
+	chdir(t, wt)
+
+	if err := RecordRelationship("feat", "main"); err != nil {
+		t.Fatalf("RecordRelationship in worktree: %v", err)
+	}
+	if got := Parent("feat"); got != "main" {
+		t.Fatalf("Parent(feat) = %q, want main", got)
+	}
+
+	// The main checkout sees the same stack config.
+	chdir(t, dir)
+	if got := Parent("feat"); got != "main" {
+		t.Fatalf("Parent(feat) from main worktree = %q, want main", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git", "gx", "stack.json")); err != nil {
+		t.Fatalf("expected config in shared .git/gx: %v", err)
+	}
+}
+
+func TestLoadRejectsBrokenStack(t *testing.T) {
+	dir := setupStackRepo(t)
+	chdir(t, dir)
+	for _, invalid := range []map[string]any{
+		{"branches": nil},
+		{"branches": map[string]any{"topic": nil}},
+		{"branches": map[string]any{"topic": map[string]any{}}},
+		{"relationships": []string{"main"}},
+	} {
+		writeStackConfig(t, dir, invalid)
+		if _, err := Load(); err == nil {
+			t.Fatalf("accepted invalid config %v", invalid)
+		}
+	}
+}

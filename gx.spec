@@ -8,11 +8,9 @@ block_cipher = None
 hiddenimports = (
     collect_submodules('typer') +
     collect_submodules('rich') +
-    collect_submodules('textual') +
     collect_submodules('click') +
     collect_submodules('gx.commands') +
-    ['gx.ui.shelf_app',
-     'gx.utils.git',
+    ['gx.utils.git',
      'gx.utils.display',
      'gx.utils.config',
      'gx.utils.stack',
@@ -20,9 +18,8 @@ hiddenimports = (
 )
 
 datas = (
-    collect_data_files('textual') +
     collect_data_files('rich') +
-    [('src/gx/VERSION', 'gx')]
+    [('VERSION', 'gx')]
 )
 
 a = Analysis(

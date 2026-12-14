@@ -124,15 +124,15 @@ func runContext(cmd *cobra.Command, args []string) error {
 	}
 
 	// Active operations
-	root, _ := git.RepoRoot()
-	if root != "" {
-		if git.FileExists(filepath.Join(root, ".git", git.MergeHeadPath)) {
+	gitDir, _ := git.GitDir()
+	if gitDir != "" {
+		if git.FileExists(filepath.Join(gitDir, git.MergeHeadPath)) {
 			fmt.Println()
 			ui.PrintWarning("Merge in progress")
-		} else if git.DirExists(filepath.Join(root, ".git", git.RebaseMergePath)) || git.DirExists(filepath.Join(root, ".git", git.RebaseApplyPath)) {
+		} else if git.DirExists(filepath.Join(gitDir, git.RebaseMergePath)) || git.DirExists(filepath.Join(gitDir, git.RebaseApplyPath)) {
 			fmt.Println()
 			ui.PrintWarning("Rebase in progress")
-		} else if git.FileExists(filepath.Join(root, ".git", git.CherryPickHeadPath)) {
+		} else if git.FileExists(filepath.Join(gitDir, git.CherryPickHeadPath)) {
 			fmt.Println()
 			ui.PrintWarning("Cherry-pick in progress")
 		}
