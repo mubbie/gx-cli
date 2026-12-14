@@ -58,12 +58,14 @@ jobs:
   python-test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.12"]
         include:
           # Oldest and newest Pythons the package claims to support.
-          - os: ubuntu-latest
+          # setup-python has no 3.9 builds for the newest Ubuntu image.
+          - os: ubuntu-24.04
             python-version: "3.9"
           - os: ubuntu-latest
             python-version: "3.13"
