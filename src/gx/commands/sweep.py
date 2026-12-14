@@ -21,6 +21,17 @@ from gx.utils.git import (
 )
 
 
+def _branch_dates() -> dict[str, str]:
+    """Last author date of every local branch, from one for-each-ref call."""
+    output = run_git(["for-each-ref", "--format=%(refname)%09%(authordate:iso-strict)", "refs/heads/"], check=False)
+    dates: dict[str, str] = {}
+    for line in output.splitlines():
+        ref, _, date = line.partition("\t")
+        if ref.startswith("refs/heads/"):
+            dates[ref[len("refs/heads/"):]] = time_ago(date) if date else "unknown"
+    return dates
+
+
 def _get_merged_branches(head_branch: str) -> list[dict]:
     """Get branches fully merged into head_branch."""
     merged = sorted(get_merged_branches(head_branch))
@@ -33,18 +44,12 @@ def _get_merged_branches(head_branch: str) -> list[dict]:
     except GitError:
         pass
 
-    branches = []
-    for name in merged:
-        if name == head_branch or name == current:
-            continue
-        # Get merge date
-        try:
-            date_out = run_git(["log", "-1", "--format=%aI", name], check=False)
-            date_str = time_ago(date_out) if date_out else "unknown"
-        except GitError:
-            date_str = "unknown"
-        branches.append({"name": name, "date": date_str})
-    return branches
+    dates = _branch_dates()
+    return [
+        {"name": name, "date": dates.get(name, "unknown")}
+        for name in merged
+        if name not in (head_branch, current)
+    ]
 
 
 def _get_squash_merged_branches(head_branch: str, already_merged: set[str]) -> list[dict]:
@@ -77,13 +82,12 @@ def _get_squash_merged_branches(head_branch: str, already_merged: set[str]) -> l
         # If all lines start with "-", all patches are present on head_branch
         lines = cherry_output.splitlines()
         if lines and all(line.strip().startswith("-") for line in lines):
-            try:
-                date_out = run_git(["log", "-1", "--format=%aI", name], check=False)
-                date_str = time_ago(date_out) if date_out else "unknown"
-            except GitError:
-                date_str = "unknown"
-            candidates.append({"name": name, "date": date_str})
+            candidates.append({"name": name})
 
+    if candidates:
+        dates = _branch_dates()
+        for c in candidates:
+            c["date"] = dates.get(c["name"], "unknown")
     return candidates
 
 

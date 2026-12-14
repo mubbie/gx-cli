@@ -644,3 +644,12 @@ def test_sync_when_pre_rebase_hook_refuses(tmp_path):
         assert "Nothing was changed" in res.out
         assert "rebasing is blocked here" in res.out
         assert res.repo.subjects("B", "main~1") == ["b1", "a1"]
+
+
+@pytest.mark.parametrize("args", [["nuke", "--orphans", "--dry-run"], ["nuke"], ["sweep", "--dry-run"]])
+def test_argument_handling(tmp_path, args):
+    def setup(r: Repo) -> None:
+        r.branch("merged", "main")
+        r.git("checkout", "-q", "main")
+
+    both(tmp_path, setup, args)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+from typing import Optional
 
 import typer
 
@@ -101,7 +102,7 @@ def _resolve_branches(pattern: str) -> list[str]:
 
 
 def nuke(
-    pattern: str = typer.Argument(..., help="Branch name or glob pattern to delete."),
+    pattern: Optional[str] = typer.Argument(None, help="Branch name or glob pattern to delete."),
     local: bool = typer.Option(False, "--local", help="Only delete local branch."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be deleted."),
     yes: bool = typer.Option(False, "-y", "--yes", help="Skip confirmation."),
@@ -118,6 +119,10 @@ def nuke(
     if orphans:
         _nuke_orphans(dry_run, yes)
         return
+
+    if not pattern:
+        print_error("Branch name or pattern required. Usage: gx nuke <branch>")
+        raise typer.Exit(1)
 
     branches = _resolve_branches(pattern)
     if not branches:
