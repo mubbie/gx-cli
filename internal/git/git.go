@@ -217,7 +217,12 @@ func CommonDir() (string, error) {
 // RefExists reports whether name resolves to a commit: a branch, a tag, a
 // remote-tracking ref or a SHA. Use LocalBranchExists for branches.
 func RefExists(name string) bool {
-	_, err := Run("rev-parse", "--verify", name)
+	ref := BranchRef(name)
+	if strings.HasPrefix(ref, "-") {
+		// Not a branch, tag or remote-tracking ref, and git would read it as an option.
+		return false
+	}
+	_, err := Run("rev-parse", "--verify", "--quiet", ref+"^{commit}")
 	return err == nil
 }
 
@@ -269,14 +274,31 @@ func AheadBehind(a, b string) (ahead, behind int) {
 	return
 }
 
+// UpstreamRef returns the remote-tracking ref a local branch tracks, as a
+// full ref and as its short name (e.g. "origin/main"), or "" when the branch
+// tracks nothing or that ref doesn't exist. It reads the branch's ref instead
+// of <branch>@{upstream}, which git takes for an option when the branch is
+// called "-x".
+func UpstreamRef(branch string) (full, short string) {
+	out := RunUnchecked("for-each-ref", "--format=%(upstream)%09%(upstream:short)", "refs/heads/"+branch)
+	line, _, _ := strings.Cut(out, "\n")
+	full, short, _ = strings.Cut(line, "\t")
+	if !strings.HasPrefix(full, "refs/") {
+		return "", ""
+	}
+	if _, err := Run("rev-parse", "--verify", "--quiet", full); err != nil {
+		return "", ""
+	}
+	return full, short
+}
+
 // IsCommitPushed checks if HEAD exists on the remote tracking branch.
 func IsCommitPushed() bool {
 	branch, err := CurrentBranch()
 	if err != nil {
 		return false
 	}
-	tracking := RunUnchecked("rev-parse", "--abbrev-ref", branch+"@{upstream}")
-	if tracking == "" {
+	if full, _ := UpstreamRef(branch); full == "" {
 		return false
 	}
 	out := RunUnchecked("branch", "-r", "--contains", "HEAD")

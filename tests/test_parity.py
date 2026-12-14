@@ -782,6 +782,54 @@ def test_configured_trunk_is_never_deleted(tmp_path, args):
             assert "trunk" in res.out, res.out
 
 
+@pytest.mark.parametrize("case", ["conflicts", "context", "context-tracking", "oops", "oops-file", "who"])
+def test_branch_named_like_an_option_as_an_argument(tmp_path, case):
+    # rev-parse --verify -merged and -feat@{upstream} were read as options:
+    # conflicts said the branch didn't exist, and the bogus upstream made
+    # context print "Tracking: -feat@{upstream}" and oops call an unpushed
+    # commit pushed. Paths named like options broke oops --add and who.
+    args = {
+        "conflicts": ["conflicts", "--", "-merged"],
+        "context": ["context"],
+        "context-tracking": ["context"],
+        "oops": ["oops", "-m", "amended"],
+        "oops-file": ["oops", "--add", "-x.txt"],
+        "who": ["who", "--", "-x.txt"],
+    }[case]
+
+    def setup(r: Repo) -> None:
+        _dash_branches(r)
+        r.git("checkout", "-q", "--end-of-options", "-feat", "--")
+        r.git("reset", "-q", "--hard", "main")  # -feat's commit is also on origin/main
+        if case == "context-tracking":
+            r.git("push", "-q", "origin", "refs/heads/-feat:refs/heads/-feat")
+            r.git("config", "branch.-feat.remote", "origin")
+            r.git("config", "branch.-feat.merge", "refs/heads/-feat")
+        if case in ("oops-file", "who"):
+            r.commit("x", "-x.txt", "one\n")
+        if case == "oops-file":
+            r.write("-x.txt", "two\n")
+
+    go, py = both(tmp_path, setup, args, stdin="y\n")
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert "@{upstream}" not in res.out and "does not exist" not in res.out, res.out
+        assert "unknown switch" not in res.out and "unknown option" not in res.out, res.out
+        if case == "conflicts":
+            assert "Checking -feat against -merged" in res.out, res.out
+        if case == "context":
+            assert "Tracking" not in res.out, res.out
+        if case == "context-tracking":
+            assert "origin/-feat (up to date)" in res.out, res.out
+        if case == "oops":
+            assert r.subjects("HEAD")[0] == "amended", res.out
+        if case == "oops-file":
+            assert res.snap["status"] == "", res.out
+        if case == "who":
+            assert "Parity" in res.out, res.out
+
+
 def _locked_and_protected(r: Repo) -> None:
     """A merged branch checked out in another worktree, and a remote that refuses deletions."""
     r.branch("locked", "main")

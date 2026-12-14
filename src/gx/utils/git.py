@@ -275,9 +275,44 @@ def branch_ref(name: str, cwd: str | None = None) -> str:
 
     Git resolves a bare name to a tag before a branch, so without this a tag
     named like the branch would be used instead. A name that is not a local
-    branch (a tag, a SHA, a remote-tracking ref) is passed through.
+    branch (a tag, a SHA, a remote-tracking ref) is passed through, except
+    that a tag or remote-tracking ref starting with "-" is returned as its
+    full ref, so git never reads it as an option.
     """
-    return f"refs/heads/{name}" if local_branch_exists(name, cwd=cwd) else name
+    if local_branch_exists(name, cwd=cwd):
+        return f"refs/heads/{name}"
+    if name.startswith("-"):
+        for prefix in ("refs/tags/", "refs/remotes/"):
+            if run_git(["rev-parse", "--verify", "--quiet", prefix + name], cwd=cwd, check=False):
+                return prefix + name
+    return name
+
+
+def ref_exists(name: str, cwd: str | None = None) -> bool:
+    """True if name resolves to a commit: a branch, a tag, a remote-tracking ref or a SHA."""
+    ref = branch_ref(name, cwd=cwd)
+    if ref.startswith("-"):
+        # Not a branch, tag or remote-tracking ref, and git would read it as an option.
+        return False
+    return bool(run_git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=cwd, check=False))
+
+
+def get_upstream_ref(branch: str, cwd: str | None = None) -> tuple[str, str]:
+    """The remote-tracking ref a local branch tracks: (full ref, short name such as "origin/main").
+
+    ("", "") when the branch tracks nothing or that ref doesn't exist. Reads
+    the branch's ref instead of <branch>@{upstream}, which git takes for an
+    option when the branch is called "-x".
+    """
+    out = run_git(
+        ["for-each-ref", "--format=%(upstream)%09%(upstream:short)", f"refs/heads/{branch}"], cwd=cwd, check=False,
+    )
+    full, _, short = out.partition("\n")[0].partition("\t")
+    if not full.startswith("refs/"):
+        return "", ""
+    if not run_git(["rev-parse", "--verify", "--quiet", full], cwd=cwd, check=False):
+        return "", ""
+    return full, short
 
 
 def force_push_args() -> list[str]:
@@ -595,12 +630,7 @@ def is_commit_pushed(ref: str = "HEAD", cwd: str | None = None) -> bool:
     """Check if a commit exists on the remote tracking branch."""
     try:
         branch = get_current_branch(cwd=cwd)
-        tracking = run_git(
-            ["rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}"],
-            cwd=cwd,
-            check=False,
-        )
-        if not tracking:
+        if not get_upstream_ref(branch, cwd=cwd)[0]:
             return False
         result = run_git(
             ["branch", "-r", "--contains", ref],

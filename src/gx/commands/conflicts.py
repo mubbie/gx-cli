@@ -14,6 +14,7 @@ from gx.utils.git import (
     get_current_branch,
     get_head_branch,
     get_merge_base,
+    ref_exists,
     run_git,
 )
 
@@ -213,9 +214,7 @@ def conflicts(
         raise typer.Exit(0)
 
     # Verify target exists
-    try:
-        run_git(["rev-parse", "--verify", target_branch])
-    except GitError:
+    if not ref_exists(target_branch):
         print_error(f"Branch '{target_branch}' does not exist.")
         raise typer.Exit(1)
 

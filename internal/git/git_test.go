@@ -261,3 +261,47 @@ func TestCheckoutABranchNamedLikeAnOption(t *testing.T) {
 		t.Fatalf("on %q, want -weird", got)
 	}
 }
+
+// rev-parse --verify -root and -feat@{upstream} were read as options: a
+// branch or tag called "-root" did not exist, and every "-feat" seemed to
+// track the bogus "-feat@{upstream}".
+func TestRefsNamedLikeOptions(t *testing.T) {
+	dir := setupTestRepo(t)
+	chdir(t, dir)
+	for _, args := range [][]string{
+		{"update-ref", "refs/heads/-root", "HEAD"},
+		{"update-ref", "refs/tags/-v1", "HEAD"},
+		{"update-ref", "refs/heads/-feat", "HEAD"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	for _, name := range []string{"-root", "-v1", "main"} {
+		if !RefExists(name) {
+			t.Errorf("RefExists(%q) = false", name)
+		}
+	}
+	if RefExists("-missing") {
+		t.Error(`RefExists("-missing") = true`)
+	}
+	if got := BranchRef("-v1"); got != "refs/tags/-v1" {
+		t.Errorf(`BranchRef("-v1") = %q, want refs/tags/-v1`, got)
+	}
+	if full, short := UpstreamRef("-feat"); full != "" || short != "" {
+		t.Errorf(`UpstreamRef("-feat") = %q, %q without any upstream`, full, short)
+	}
+	for _, args := range [][]string{
+		{"remote", "add", "origin", dir},
+		{"update-ref", "refs/remotes/origin/-feat", "HEAD"},
+		{"config", "branch.-feat.remote", "origin"},
+		{"config", "branch.-feat.merge", "refs/heads/-feat"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	if full, short := UpstreamRef("-feat"); full != "refs/remotes/origin/-feat" || short != "origin/-feat" {
+		t.Errorf(`UpstreamRef("-feat") = %q, %q`, full, short)
+	}
+}

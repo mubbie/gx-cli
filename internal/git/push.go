@@ -40,10 +40,19 @@ func LocalBranchExists(name string) bool {
 // BranchRef returns refs/heads/<name> when name is a local branch, otherwise
 // name unchanged (a tag, a SHA or a remote-tracking ref given by the user).
 // Git resolves a bare name to a tag before a branch, so without this a tag
-// named like the branch would be used instead.
+// named like the branch would be used instead. A name starting with "-" that
+// is a tag or a remote-tracking ref is returned as its full ref, so git never
+// reads it as an option.
 func BranchRef(name string) string {
 	if LocalBranchExists(name) {
 		return "refs/heads/" + name
+	}
+	if strings.HasPrefix(name, "-") {
+		for _, prefix := range []string{"refs/tags/", "refs/remotes/"} {
+			if _, err := Run("rev-parse", "--verify", "--quiet", prefix+name); err == nil {
+				return prefix + name
+			}
+		}
 	}
 	return name
 }

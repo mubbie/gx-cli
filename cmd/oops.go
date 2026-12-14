@@ -83,7 +83,7 @@ func runOops(cmd *cobra.Command, args []string) error {
 					return nil
 				}
 				// Check if file actually has changes
-				status := git.RunUnchecked("status", "--porcelain", f)
+				status := git.RunUnchecked("status", "--porcelain", "--", f)
 				if strings.TrimSpace(status) == "" {
 					ui.PrintWarning(fmt.Sprintf("Skipping %s: no changes detected", f))
 					continue
@@ -117,7 +117,7 @@ func runOops(cmd *cobra.Command, args []string) error {
 	}
 
 	for _, f := range addFiles {
-		if _, err := git.Run("add", f); err != nil {
+		if _, err := git.Run("add", "--", f); err != nil {
 			ui.PrintError(fmt.Sprintf("Failed to add %s: %s", f, err))
 			return nil
 		}

@@ -22,7 +22,7 @@ def _blame_file(filepath: str, cwd: str | None = None, since: str | None = None)
     args = ["blame", "--line-porcelain"]
     if since:
         args.extend(["--since", since])
-    args.append(filepath)
+    args.extend(["--", filepath])
     try:
         output = run_git(args, cwd=cwd)
     except GitError:
@@ -67,7 +67,7 @@ def _ts_to_relative(ts: str) -> str:
 
 def _get_tracked_files(directory: str, cwd: str | None = None) -> list[str]:
     """Get tracked files in a directory."""
-    output = run_git(["ls-files", directory], cwd=cwd)
+    output = run_git(["ls-files", "--", directory], cwd=cwd)
     if not output:
         return []
     return output.splitlines()

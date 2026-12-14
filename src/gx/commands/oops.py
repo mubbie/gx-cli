@@ -104,9 +104,9 @@ def oops(
                 dry_actions.append("Would add all unstaged changes to last commit")
             else:
                 # Check if file has changes
-                diff = run_git(["diff", "--name-only", filepath], check=False)
-                staged = run_git(["diff", "--cached", "--name-only", filepath], check=False)
-                status = run_git(["status", "--porcelain", filepath], check=False)
+                diff = run_git(["diff", "--name-only", "--", filepath], check=False)
+                staged = run_git(["diff", "--cached", "--name-only", "--", filepath], check=False)
+                status = run_git(["status", "--porcelain", "--", filepath], check=False)
                 if not diff and not staged and not status:
                     print_info(f"No changes in {filepath}, skipping.")
                     continue
@@ -146,7 +146,7 @@ def oops(
     try:
         if add:
             for filepath in add:
-                run_git(["add", filepath])
+                run_git(["add", "--", filepath])
 
         amend_args = ["commit", "--amend"]
         if message:

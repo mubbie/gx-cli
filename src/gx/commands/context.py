@@ -16,6 +16,7 @@ from gx.utils.git import (
     get_head_branch,
     get_last_commit,
     get_stash_count,
+    get_upstream_ref,
     run_git,
     time_ago,
 )
@@ -48,15 +49,12 @@ def context() -> None:
 
         # Tracking info
         try:
-            tracking = run_git(
-                ["rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}"],
-                check=False,
-            )
-            if tracking:
+            upstream, tracking = get_upstream_ref(branch)
+            if upstream:
                 # Check ahead/behind tracking branch
                 try:
                     ab = run_git(
-                        ["rev-list", "--left-right", "--count", f"refs/heads/{branch}...{tracking}"]
+                        ["rev-list", "--left-right", "--count", f"refs/heads/{branch}...{upstream}"]
                     )
                     ahead, behind = ab.split()
                     if ahead == "0" and behind == "0":

@@ -173,3 +173,19 @@ def test_checkout_branch_named_like_an_option(git_repo):
     subprocess.run(["git", "update-ref", "refs/heads/-weird", "HEAD"], cwd=git_repo, check=True)
     checkout_branch("-weird", cwd=str(git_repo))
     assert get_current_branch(cwd=str(git_repo)) == "-weird"
+
+
+def test_refs_named_like_options(git_repo):
+    """rev-parse --verify -root and -feat@{upstream} were read as options."""
+    cwd = str(git_repo)
+    for ref in ("refs/heads/-root", "refs/tags/-v1", "refs/heads/-feat"):
+        _git(["update-ref", ref, "HEAD"], git_repo)
+    assert all(gitmod.ref_exists(name, cwd=cwd) for name in ("-root", "-v1", "main"))
+    assert not gitmod.ref_exists("-missing", cwd=cwd)
+    assert gitmod.branch_ref("-v1", cwd=cwd) == "refs/tags/-v1"
+    assert gitmod.get_upstream_ref("-feat", cwd=cwd) == ("", "")
+    _git(["remote", "add", "origin", cwd], git_repo)
+    _git(["update-ref", "refs/remotes/origin/-feat", "HEAD"], git_repo)
+    _git(["config", "branch.-feat.remote", "origin"], git_repo)
+    _git(["config", "branch.-feat.merge", "refs/heads/-feat"], git_repo)
+    assert gitmod.get_upstream_ref("-feat", cwd=cwd) == ("refs/remotes/origin/-feat", "origin/-feat")

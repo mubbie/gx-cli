@@ -68,7 +68,7 @@ func whoFile(path string, n int, since string) error {
 	if since != "" {
 		blameArgs = append(blameArgs, "--since", since)
 	}
-	blameArgs = append(blameArgs, path)
+	blameArgs = append(blameArgs, "--", path)
 	out, err := git.Run(blameArgs...)
 	if err != nil {
 		sp.Stop()
@@ -155,7 +155,7 @@ func whoFile(path string, n int, since string) error {
 func whoDir(dir string, n int, since string, noLimit bool) error {
 	sp := ui.StartSpinner(fmt.Sprintf("Analyzing %s...", dir))
 
-	filesOut, err := git.Run("ls-files", dir)
+	filesOut, err := git.Run("ls-files", "--", dir)
 	if err != nil || filesOut == "" {
 		sp.Stop()
 		ui.PrintInfo(fmt.Sprintf("No tracked files in %s", dir))
@@ -203,7 +203,7 @@ func whoDir(dir string, n int, since string, noLimit bool) error {
 			if since != "" {
 				bArgs = append(bArgs, "--since", since)
 			}
-			bArgs = append(bArgs, f)
+			bArgs = append(bArgs, "--", f)
 			out := git.RunUnchecked(bArgs...)
 			counts := map[string]int{}
 			emails := map[string]string{}
