@@ -11,15 +11,27 @@ class GitError(Exception):
     """Raised when a git command fails."""
 
 
+# Commands that change the repository (or talk to a remote) must never be
+# killed by a timeout: a SIGKILLed rebase, reset or checkout can leave a
+# half-applied operation and a stale index.lock behind.
+_NO_TIMEOUT = frozenset({
+    "am", "branch", "checkout", "cherry-pick", "clone", "commit", "fetch", "gc", "merge", "pull",
+    "push", "read-tree", "rebase", "remote", "reset", "restore", "revert", "stash", "switch",
+    "update-ref", "worktree",
+})
+_QUERY_TIMEOUT = 30
+
+
 def run_git(args: list[str], cwd: str | None = None, check: bool = True) -> str:
     """Run a git command and return stdout. Raises GitError on failure if check=True."""
+    timeout = None if args and args[0] in _NO_TIMEOUT else _QUERY_TIMEOUT
     try:
         result = subprocess.run(
             ["git"] + args,
             capture_output=True,
             text=True,
             cwd=cwd,
-            timeout=30,
+            timeout=timeout,
             encoding="utf-8",
             errors="replace",
         )
@@ -30,7 +42,7 @@ def run_git(args: list[str], cwd: str | None = None, check: bool = True) -> str:
     except FileNotFoundError:
         raise GitError("git is not installed or not in PATH")
     except subprocess.TimeoutExpired:
-        raise GitError(f"git {' '.join(args)} timed out after 30 seconds")
+        raise GitError(f"git {' '.join(args)} timed out after {_QUERY_TIMEOUT} seconds")
 
 
 def ensure_git_repo(cwd: str | None = None) -> None:
