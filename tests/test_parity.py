@@ -1319,6 +1319,23 @@ def test_view_and_drift_compare_against_the_branch_not_a_tag(tmp_path):
             assert "2 behind" not in res.out and "3 ahead" not in res.out, res.out
 
 
+@pytest.mark.parametrize("metadata", [{"main_branch": ""}, {}, {"main_branch": None}], ids=["empty", "missing", "null"])
+@pytest.mark.parametrize("args, shown", [(["view"], "vs master:"), (["init"], "Trunk: master")])
+def test_a_trunk_left_out_of_stack_json_is_the_head_branch(tmp_path, metadata, args, shown):
+    # Go took the head branch for an empty or missing main_branch; Python
+    # took "" (no comparison in gx view, an empty trunk in gx init) or "main".
+    def setup(r: Repo) -> None:
+        r.git("branch", "-m", "main", "master")
+        r.branch("feature", "master", "f1")
+        d = r.work / ".git" / "gx"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "stack.json").write_text(json.dumps({"branches": {}, "metadata": metadata}))
+
+    go, py = both(tmp_path, setup, args, with_origin=False)
+    for res in (go, py):
+        assert res.code == 0 and shown in res.out, res.out
+
+
 def _trunk_without_main(r: Repo) -> None:
     r.git("branch", "-m", "main", "trunk")
     r.git("checkout", "-q", "-b", "feature")

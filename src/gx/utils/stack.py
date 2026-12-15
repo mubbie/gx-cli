@@ -97,8 +97,10 @@ def load_stack_config() -> dict:
         data = _migrate_config(data)
         if "branches" not in data:
             data["branches"] = {}
-        if "metadata" not in data:
-            data["metadata"] = {"main_branch": get_head_branch()}
+        metadata = data.setdefault("metadata", {})
+        # As in the Go version, a missing or empty trunk is the head branch.
+        if not metadata.get("main_branch"):
+            metadata["main_branch"] = get_head_branch()
         return dict(data)
     except FileNotFoundError:
         return {"branches": {}, "metadata": {"main_branch": get_head_branch()}}

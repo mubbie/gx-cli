@@ -100,7 +100,7 @@ def view() -> None:
 
     config = load_stack_config()
     branches = config.get("branches", {})
-    trunk = config.get("metadata", {}).get("main_branch", "main")
+    trunk = config["metadata"]["main_branch"]
 
     # On trunk: show summary of stacks
     if current == trunk:
