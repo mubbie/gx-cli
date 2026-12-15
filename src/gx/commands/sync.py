@@ -809,16 +809,42 @@ def _continue_plan(state: SyncState) -> list[str]:
     return actions
 
 
-def _stopped_sync_parent_heads() -> dict[str, str]:
-    """From a sync that stopped and is now planned afresh, the commit it left each finished branch on.
-
-    Without a readable saved state, nothing.
-    """
+def _stopped_sync() -> SyncState | None:
+    """The saved state of a sync that stopped and is now planned afresh, or None without a readable one."""
     try:
-        state = _load_state()
+        return _load_state()
     except GitError:
-        return {}
-    return state.finished if state else {}
+        return None
+
+
+def _known_bases(prev: SyncState | None, branch: str, parent: str) -> list[str]:
+    """The commits a stopped sync knew to be the last of parent's before branch's own commits.
+
+    That is the commit it left parent on, and the fork point it planned for
+    branch when branch was stacked on parent then too. A sync planned while a
+    stopped one is saved passes them on in its own fork points, so they hold
+    across several stops in a row.
+    """
+    if prev is None:
+        return []
+    bases = []
+    if prev.finished.get(parent):
+        bases.append(prev.finished[parent])
+    if branch in prev.chain[1:] and prev.parents[prev.chain.index(branch)] == parent:
+        bases.append(prev.fork_points[branch])
+    return bases
+
+
+def _latest_base(graph: CommitGraph, tip: str, bases: list[str]) -> str:
+    """Of bases, the latest one tip contains, or the first when tip contains none of them.
+
+    Everything up to it belongs to the parent, so the commits after it are tip's own.
+    """
+    best = bases[0]
+    for c in bases[1:]:
+        if c and graph.is_ancestor(c, tip) and not (graph.is_ancestor(best, tip) and graph.is_ancestor(c, best)):
+            best = c
+    return best
 
 
 def _continue_sync(dry_run: bool = False, no_fetch: bool = False) -> None:
@@ -1001,17 +1027,16 @@ def sync(
     state._start = dict(state.old_heads)
     problems: list[str] = []
     _, before = state.view()
-    left_on = _stopped_sync_parent_heads()
+    prev = _stopped_sync()
     for i, branch in enumerate(sync_branches, 1):
-        recorded = get_parent_head_config(config, branch) or ""
-        # A branch the stopped sync was rebasing sits on the commit that sync
-        # left its parent on, once the user finished the rebase: that is where
-        # its own commits start, even if the parent was amended or reset since.
-        left = left_on.get(parents[i], "")
-        if before.is_ancestor(left, heads[branch]) and not (
-            before.is_ancestor(recorded, heads[branch]) and before.is_ancestor(left, recorded)
-        ):
-            recorded = left
+        # A sync that stopped knew where the branch's own commits started,
+        # even if the parent was amended or reset since: the commit it left
+        # the parent on (once the user finished the branch's rebase, the
+        # branch sits on it) and the fork point it planned for the branch (the
+        # branch is still on top of it after an aborted rebase). Each one the
+        # branch contains bounds its own commits; the latest wins.
+        bases = [get_parent_head_config(config, branch) or "", *_known_bases(prev, branch, parents[i])]
+        recorded = _latest_base(before, heads[branch], bases)
         fork, _ = fork_point(heads[branch], heads[parents[i]], recorded, ancestor=before.is_ancestor)
         if not fork:
             problems.append(f"{branch} and {parents[i]} have no common history")

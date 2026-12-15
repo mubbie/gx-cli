@@ -375,19 +375,18 @@ func runSync(cmd *cobra.Command, args []string) error {
 	state.start = state.OldHeads
 	var problems []string
 	_, before := state.view()
-	leftOn := stoppedSyncParentHeads()
+	prev := stoppedSync()
 	for i, b := range syncBranches {
-		recorded := cfg.ParentHeadOf(b)
-		// A branch the stopped sync was rebasing sits on the commit that sync
-		// left its parent on, once the user finished the rebase: that is where
-		// its own commits start, even if the parent was amended or reset since.
-		if c := leftOn[parents[i+1]]; before.IsAncestor(c, heads[b]) &&
-			!(before.IsAncestor(recorded, heads[b]) && before.IsAncestor(c, recorded)) {
-			recorded = c
-		}
-		fork, _ := git.ForkPointWith(before.IsAncestor, heads[b], heads[parents[i+1]], recorded)
+		p := parents[i+1]
+		// A sync that stopped knew where b's own commits started, even if the
+		// parent was amended or reset since: the commit it left the parent on
+		// (once the user finished b's rebase, b sits on it) and the fork point
+		// it planned for b (b is still on top of it after an aborted rebase).
+		// Each one b contains bounds b's own commits; the latest wins.
+		recorded := latestBase(before.IsAncestor, heads[b], append([]string{cfg.ParentHeadOf(b)}, prev.knownBases(b, p)...))
+		fork, _ := git.ForkPointWith(before.IsAncestor, heads[b], heads[p], recorded)
 		if fork == "" {
-			problems = append(problems, fmt.Sprintf("%s and %s have no common history", b, parents[i+1]))
+			problems = append(problems, fmt.Sprintf("%s and %s have no common history", b, p))
 		}
 		state.ForkPoints[b] = fork
 		state.OwnCommits[b] = before.CountNew(fork, heads[b])
@@ -463,14 +462,45 @@ func runSync(cmd *cobra.Command, args []string) error {
 	return finishSync(cfg, state)
 }
 
-// stoppedSyncParentHeads returns, from a sync that stopped and is now
-// planned afresh, the commit it left each finished branch on. Without a
-// readable saved state it returns nothing.
-func stoppedSyncParentHeads() map[string]string {
-	if prev, err := loadSyncState(); err == nil && prev != nil {
-		return prev.Finished
+// stoppedSync returns the saved state of a sync that stopped and is now
+// planned afresh, or nil without a readable one.
+func stoppedSync() *syncState {
+	if prev, err := loadSyncState(); err == nil {
+		return prev
 	}
 	return nil
+}
+
+// knownBases returns the commits a stopped sync knew to be the last of
+// parent's before b's own commits: the commit it left parent on, and the
+// fork point it planned for b when b was stacked on parent then too. A sync
+// planned while a stopped one is saved passes them on in its own fork
+// points, so they hold across several stops in a row.
+func (s *syncState) knownBases(b, parent string) []string {
+	if s == nil {
+		return nil
+	}
+	var bases []string
+	if c := s.Finished[parent]; c != "" {
+		bases = append(bases, c)
+	}
+	if i := indexOf(s.Chain, b); i > 0 && s.Parents[i] == parent {
+		bases = append(bases, s.ForkPoints[b])
+	}
+	return bases
+}
+
+// latestBase returns, of bases, the latest one tip contains: everything up
+// to it belongs to the parent, so the commits after it are tip's own. When
+// tip contains none of them it returns the first.
+func latestBase(isAncestor func(a, b string) bool, tip string, bases []string) string {
+	best := bases[0]
+	for _, c := range bases[1:] {
+		if c != "" && isAncestor(c, tip) && !(isAncestor(best, tip) && isAncestor(c, best)) {
+			best = c
+		}
+	}
+	return best
 }
 
 // continueSync resumes a sync that stopped on a conflict, once the user has

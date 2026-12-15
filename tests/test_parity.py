@@ -2357,6 +2357,96 @@ def test_sync_again_after_a_stop_keeps_a_parent_commit_dropped_since(tmp_path):
         assert r.git("rev-parse", "B") == r.git("rev-parse", "B", cwd=r.origin)
 
 
+def _dropped_parent_commit_stack(r: Repo) -> None:
+    """main -> A (a1, a2) -> B (b1): b1 edits the file a2 adds, and conflicts with main on cf.txt."""
+    r.branch("A", "main", "a1")
+    r.commit("a2", "a2.txt", "from a2\n")
+    r.branch("B", "A")
+    r.write("a2.txt", "from a2\nedited by b1\n")
+    r.write("cf.txt", "from B\n")
+    r.git("add", "a2.txt", "cf.txt")
+    r.git("commit", "-q", "-m", "b1")
+    r.stack({"A": "main", "B": "A"})
+    r.push("A", "B")
+    r.git("checkout", "-q", "main")
+    r.commit("m2", "cf.txt", "from main\n")
+    r.push("main")
+    r.git("checkout", "-q", "B")
+
+
+def _resolve_and_drop_a2(r: Repo) -> None:
+    _resolve_cf(r)
+    r.git("checkout", "-q", "A")
+    r.git("reset", "-q", "--hard", "HEAD~1")
+
+
+def test_sync_again_after_two_stops_keeps_a_dropped_parent_commit(tmp_path):
+    # The sync stopped in B after pushing A; the user finished B's rebase and
+    # dropped a2 from A. The next sync stopped in B again (b1 needs a2) and
+    # saved only A's new tip. The user aborted that rebase, and a third sync
+    # took everything above A's tip as B's own: it put a2 back into B and
+    # force-pushed it, without a conflict.
+    go, py = both(tmp_path, _dropped_parent_commit_stack, ["sync", "--no-fetch"])
+    go, py = again(go, py, ["sync", "--no-fetch"], before=_resolve_and_drop_a2)
+    pushed_b = {}
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 1 and "Sync stopped at B." in res.out, res.out
+        assert r.git("diff", "--name-only", "--diff-filter=U") == "a2.txt", res.out
+        pushed_b[r.work] = r.git("rev-parse", "B", cwd=r.origin)
+    go, py = again(go, py, ["sync", "--no-fetch"], before=lambda r: r.git("rebase", "--abort"))
+    for res in (go, py):
+        r = res.repo
+        # Only b1 is B's own: it conflicts again instead of bringing a2 back.
+        assert res.code == 1 and "Sync stopped at B." in res.out, res.out
+        assert r.git("diff", "--name-only", "--diff-filter=U") == "a2.txt", res.out
+        assert r.git("rev-parse", "B", cwd=r.origin) == pushed_b[r.work]
+        r.git("rebase", "--abort")
+        assert "a2" not in r.subjects("A", "main")
+
+
+def test_sync_again_after_a_stop_in_the_parent_keeps_its_plan_for_the_child(tmp_path):
+    # B's parent_head in stack.json was older than A's tip. The sync stopped
+    # in A; the user finished A's rebase, dropped a2 from it, and main moved,
+    # so --continue sent them to gx sync. Planned afresh from the old
+    # parent_head, B took a2 as its own and the sync pushed it.
+    def setup(r: Repo) -> None:
+        r.branch("A", "main")
+        r.commit("a1", "cf.txt", "from A\n")
+        r.branch("B", "A", "b1")
+        r.stack({"A": "main", "B": "A"})
+        r.git("checkout", "-q", "A")
+        r.commit("a2", "a2.txt", "from a2\n")
+        r.git("checkout", "-q", "B")
+        r.git("rebase", "-q", "A")
+        r.push("A", "B")
+        r.git("checkout", "-q", "main")
+        r.commit("m2", "cf.txt", "from main\n")
+        r.push("main")
+        r.git("checkout", "-q", "B")
+
+    def resolve_drop_and_move_main(r: Repo) -> None:
+        _resolve_cf(r)
+        r.git("reset", "-q", "--hard", "HEAD~1")
+        r.git("checkout", "-q", "main")
+        r.commit("m3")
+        r.push("main")
+        r.git("checkout", "-q", "B")
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch"])
+    for res in (go, py):
+        assert res.code == 1 and "Sync stopped at A." in res.out, res.out
+    go, py = again(go, py, ["sync", "--continue", "--no-fetch"], before=resolve_drop_and_move_main)
+    for res in (go, py):
+        assert res.code == 1 and "main changed since the sync stopped" in res.out, res.out
+    go, py = again(go, py, ["sync", "--no-fetch"])
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert r.subjects("B", "main") == ["b1", "a1"], res.out
+        assert r.git("rev-parse", "B") == r.git("rev-parse", "B", cwd=r.origin)
+
+
 def test_sync_continue_checks_worktrees_like_a_fresh_sync(tmp_path):
     def abort_and_lock_b(r: Repo) -> None:
         r.git("rebase", "--abort")

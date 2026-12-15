@@ -526,3 +526,61 @@ func TestDecodeSyncStateRefusesNullsAndMissingFields(t *testing.T) {
 		}
 	}
 }
+
+// stopInBAfterPushingA builds main -> A (a1, a2) -> B (b1), where b1 edits
+// the file a2 adds and conflicts with main, runs gx sync (it pushes A and
+// stops in B), finishes B's rebase and drops a2 from A.
+func stopInBAfterPushingA(t *testing.T) string {
+	t.Helper()
+	work, _ := newOriginRepo(t)
+	write := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(work, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitT(t, work, "checkout", "--quiet", "-b", "A")
+	commitFile(t, work, "a1.txt")
+	commitFile(t, work, "a2.txt")
+	gitT(t, work, "checkout", "--quiet", "-b", "B")
+	write("a2.txt", "a2.txt\nedited by b1\n")
+	write("cf.txt", "from B\n")
+	gitT(t, work, "add", "a2.txt", "cf.txt")
+	gitT(t, work, "commit", "--quiet", "-m", "b1")
+	writeStack(t, work, map[string]string{"A": "main", "B": "A"})
+	gitT(t, work, "push", "--quiet", "origin", "A", "B")
+	gitT(t, work, "checkout", "--quiet", "main")
+	write("cf.txt", "from main\n")
+	gitT(t, work, "add", "cf.txt")
+	gitT(t, work, "commit", "--quiet", "-m", "m2")
+	gitT(t, work, "push", "--quiet", "origin", "main")
+	gitT(t, work, "checkout", "--quiet", "B")
+	if err := runGx(t, work, "sync", "--no-fetch"); err == nil {
+		t.Fatal("expected a conflict in B")
+	}
+	write("cf.txt", "resolved\n")
+	gitT(t, work, "add", "cf.txt")
+	gitT(t, work, "rebase", "--continue")
+	gitT(t, work, "checkout", "--quiet", "A")
+	gitT(t, work, "reset", "--quiet", "--hard", "HEAD~1")
+	return work
+}
+
+// After a second stop in B, which saved only A's new tip, an aborted rebase
+// and a third gx sync put a2, dropped from A, back into B and force-pushed
+// it.
+func TestSyncAgainAfterTwoStopsKeepsADroppedParentCommit(t *testing.T) {
+	work := stopInBAfterPushingA(t)
+	pushedB := gitT(t, work, "ls-remote", "origin", "refs/heads/B")
+	for range 2 {
+		if err := runGx(t, work, "sync", "--no-fetch"); err == nil {
+			t.Fatalf("expected B to conflict again; B is %s", subjects(t, work, "main..B"))
+		}
+		if got := gitT(t, work, "diff", "--name-only", "--diff-filter=U"); got != "a2.txt" {
+			t.Fatalf("conflicts in %q", got)
+		}
+		gitT(t, work, "rebase", "--abort")
+	}
+	if got := gitT(t, work, "ls-remote", "origin", "refs/heads/B"); got != pushedB {
+		t.Fatalf("B was pushed: %s", got)
+	}
+}

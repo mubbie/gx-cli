@@ -389,3 +389,42 @@ def test_messages_keep_square_brackets(capsys):
     assert "[rejected]" in out
     assert "[branch]" in out
     assert "[x]" in out
+
+
+def _stop_in_b_after_pushing_a(repo):
+    """main -> A (a1, a2) -> B (b1): b1 edits the file a2 adds; the sync pushes A and stops in B."""
+    git(repo, "checkout", "-q", "-b", "A")
+    commit(repo, "a1.txt")
+    commit(repo, "a2.txt")
+    git(repo, "checkout", "-q", "-b", "B")
+    (repo / "a2.txt").write_text("a2.txt\nedited by b1\n")
+    commit(repo, "cf.txt", "from B\n")
+    git(repo, "add", "a2.txt")
+    git(repo, "commit", "-q", "--amend", "--no-edit")
+    write_stack(repo, {"A": "main", "B": "A"})
+    git(repo, "push", "-q", "origin", "A", "B")
+    git(repo, "checkout", "-q", "main")
+    commit(repo, "cf.txt", "from main\n")
+    git(repo, "push", "-q", "origin", "main")
+    git(repo, "checkout", "-q", "B")
+    result = runner.invoke(app, ["sync", "--no-fetch"])
+    assert result.exit_code == 1 and "Sync stopped at B." in result.output, result.output
+    (repo / "cf.txt").write_text("resolved\n")
+    git(repo, "add", "cf.txt")
+    git(repo, "-c", "core.editor=true", "rebase", "--continue")
+
+
+def test_sync_again_after_two_stops_keeps_a_dropped_parent_commit(repo):
+    # After a second stop in B, which saved only A's new tip, an aborted
+    # rebase and a third gx sync put a2, dropped from A, back into B and
+    # force-pushed it.
+    _stop_in_b_after_pushing_a(repo)
+    git(repo, "checkout", "-q", "A")
+    git(repo, "reset", "-q", "--hard", "HEAD~1")
+    pushed_b = git(repo, "ls-remote", "origin", "refs/heads/B")
+    for _ in range(2):
+        result = runner.invoke(app, ["sync", "--no-fetch"])
+        assert result.exit_code == 1 and "Sync stopped at B." in result.output, result.output
+        assert git(repo, "diff", "--name-only", "--diff-filter=U") == "a2.txt"
+        git(repo, "rebase", "--abort")
+    assert git(repo, "ls-remote", "origin", "refs/heads/B") == pushed_b
