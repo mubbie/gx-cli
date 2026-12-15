@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -2531,6 +2532,33 @@ def test_sync_that_changes_nothing_keeps_what_a_stop_knew(tmp_path):
         assert res.code == 0, res.out
         assert r.subjects("B", "main") == ["b1", "a1"], res.out
         assert r.git("rev-parse", "B") == r.git("rev-parse", "B", cwd=r.origin)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="replaces git with a shell script")
+def test_sync_says_only_that_the_abort_failed(tmp_path):
+    # Go also printed "sync stopped: a branch did not end up where expected"
+    # when git rebase --abort failed after an --update-refs conflict.
+    real_git = shutil.which("git")
+
+    def setup(r: Repo) -> None:
+        _linear_conflict("A", ("A", "B"))(r)
+        shim = r.base / "shim"
+        shim.mkdir()
+        (shim / "git").write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "rebase" ] && [ "$2" = "--abort" ]; then echo "abort refused" >&2; exit 1; fi\n'
+            f'exec "{real_git}" "$@"\n'
+        )
+        (shim / "git").chmod(0o755)
+        r.env["PATH"] = f"{shim}{os.pathsep}{r.env['PATH']}"
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch"])
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert "git rebase --abort failed: abort refused" in res.out, res.out
+        assert "Finish or abort the rebase by hand, then run gx sync again." in res.out, res.out
+        assert "did not end up where expected" not in res.out, res.out
+        assert "Pushed" not in res.out and res.snap["sync_state"] is None, res.out
 
 
 @pytest.mark.parametrize("key", ["STOPPED_AT", "OWN_COMMITS", "Finished"])

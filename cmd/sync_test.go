@@ -546,6 +546,14 @@ func TestDecodeSyncStateReadsOnlyExactKeys(t *testing.T) {
 	}
 }
 
+// A failed git rebase --abort is explained where it happens; the sync used
+// to add "sync stopped: a branch did not end up where expected".
+func TestSyncStoppedAddsNothingAfterAFailedAbort(t *testing.T) {
+	if err := syncStopped(nil, &syncState{failed: true, abortFailed: true}); err != nil {
+		t.Fatalf("got %v", err)
+	}
+}
+
 // stopInBAfterPushingA builds main -> A (a1, a2) -> B (b1), where b1 edits
 // the file a2 adds and conflicts with main, runs gx sync (it pushes A and
 // stops in B), finishes B's rebase and drops a2 from A.

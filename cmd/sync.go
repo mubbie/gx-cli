@@ -59,8 +59,10 @@ type syncState struct {
 	// the branches it rewrote back there.
 	start map[string]string
 	// failed is set when a rebase finished but left a branch somewhere
-	// unexpected; nothing more may be pushed then.
-	failed bool
+	// unexpected, or git rebase --abort failed; nothing more may be pushed
+	// then. abortFailed tells the second case apart.
+	failed      bool
+	abortFailed bool
 	// rewritten holds the commit each branch was left on by a rebase this
 	// process ran. A failed sync only puts back branches still there, so
 	// work the user did after the sync started is never thrown away.
@@ -717,6 +719,11 @@ func continuePlan(state *syncState) []string {
 // pushes the branches that were finished before it, and explains how to go on.
 func syncStopped(cfg *stack.Config, state *syncState) error {
 	if state.failed {
+		if state.abortFailed {
+			// The output above says what went wrong and what to do; the CLI
+			// exits 1 after printing an error.
+			return nil
+		}
 		return fmt.Errorf("sync stopped: a branch did not end up where expected")
 	}
 	inProgress := git.RebaseInProgress()
@@ -1094,8 +1101,10 @@ func syncUpdateRefs(state *syncState) updateRefsResult {
 		if abortOut, err := git.RunCombined("rebase", "--abort"); err != nil {
 			ui.PrintError("Rebase conflict encountered, and git rebase --abort failed: " + strings.TrimSpace(abortOut))
 			fmt.Println("  Finish or abort the rebase by hand, then run gx sync again.")
-			// Nothing is saved or pushed: there is no sync to continue.
+			// Nothing is saved or pushed, and a saved state of an earlier
+			// stopped sync is left as it was.
 			state.failed = true
+			state.abortFailed = true
 			return updateRefsFailed
 		}
 		state.Stopped = ""
