@@ -235,7 +235,13 @@ def test_removing_an_unlanded_parent_keeps_its_commits_in_children():
         "B": {"parent": "A", "parent_head": "atip"},
     }
     _remove_from_config(config, "A", landed=lambda parent, sha: True)
-    assert config["branches"] == {"B": {"parent": "main", "parent_head": "atip"}}
+    assert config["branches"] == {"B": {"parent": "main", "parent_head": "atip", "landed_parent": "A"}}
+
+    # B is deleted without having landed: C goes back to where B started, so
+    # what B still had of A is now C's to leave out.
+    config["branches"]["C"] = {"parent": "B", "parent_head": "btip"}
+    _remove_from_config(config, "B", landed=lambda parent, sha: False)
+    assert config["branches"] == {"C": {"parent": "main", "parent_head": "atip", "landed_parent": "A"}}
 
 
 def test_cycle_from():
