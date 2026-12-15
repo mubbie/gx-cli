@@ -922,6 +922,7 @@ class Reworked:
             args = ["sync", "--no-fetch"]
         r = self.pair.go
         above = above_parent(r, self.parents)
+        shas = {b: {subject: sha for sha, subject in commits} for b, commits in above.items()}
         _, text, before, after = self.pair.gx(args, "y\n")["go"]
         ctx = self.pair.context(text)
         assert "did not end up where expected" not in text, ctx
@@ -934,7 +935,12 @@ class Reworked:
                 places.append(("origin ", r.origin))
             for where, cwd in places:
                 have = set(r.git("log", "--format=%s", ref, cwd=cwd).splitlines())
-                assert wants <= have, f"{where}{branch} lost {sorted(wants - have)}\n{ctx}"
+                # git drops a commit whose change its parent has, when B was squash-merged with it in, say.
+                lost = [s for s in wants - have
+                        if s not in shas[branch] or not same_files(r, shas[branch][s], self.parents[branch])]
+                assert not lost, f"{where}{branch} lost {sorted(lost)}\n{ctx}"
+            # Those are the parent's from now on.
+            wants &= branch_subjects(r, branch)
 
 
 def run_rework_episode(tmp_path, seed: int) -> None:
