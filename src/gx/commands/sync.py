@@ -327,10 +327,10 @@ def _report_unexpected(state: SyncState, problem: str) -> None:
     state.failed = True
     restored, kept, left = _restore_old_heads(state)
     state.forget()
-    # A --continue that put every branch back where it found them leaves the
-    # repo as the saved state describes it, so the state is kept: the run
-    # changed nothing, and gx sync starts afresh either way.
-    keep = state._resumed and not kept and not left
+    # A run that put every branch back where it found them changed nothing,
+    # so a saved state is kept: for --continue it still describes the repo,
+    # and for a fresh sync it is the earlier stopped sync, untouched.
+    keep = not kept and not left
     if not keep:
         _clear_state()
     if restored:
@@ -350,7 +350,7 @@ def _report_unexpected(state: SyncState, problem: str) -> None:
         for branch in left:
             console.print(f"    git branch -f {branch} {state.restore_point(branch)}", markup=False, highlight=False)
         console.print("  (use git reset --keep <commit> for the branch you are on)")
-    if keep:
+    if keep and state._resumed:
         console.print(f"  The stopped sync is kept: run {RESUME} again, or gx sync to start over.", markup=False)
     try:
         _restore_original(state)
@@ -478,7 +478,8 @@ def _sync_with_update_refs(state: SyncState) -> str:
                 + (aborted.stdout + aborted.stderr).strip()
             )
             console.print("  Finish or abort the rebase by hand, then run gx sync again.")
-            # Nothing is saved or pushed: there is no sync to continue.
+            # Nothing is saved or pushed, and a saved state of an earlier
+            # stopped sync is left as it was.
             state.failed = True
             return _REFS_FAILED
         state.stopped_at = ""
@@ -668,7 +669,6 @@ def _sync_stopped(config: dict, state: SyncState) -> None:
         if state._resumed:
             console.print(f"  Fix the problem above, then run: {RESUME}", markup=False)
         else:
-            _clear_state()
             try:
                 _restore_original(state)
             except typer.Exit:
@@ -1084,7 +1084,10 @@ def sync(
 
     # Before rewriting anything, note which remote tips each branch already contains.
     state.leases = integrated_remote_tips(heads, sync_branches)
-    _clear_state()
+    # A saved state of an earlier stopped sync stays until this run has
+    # changed something: then it saves its own state (stopped) or clears it
+    # (done). A run that fails with nothing changed leaves it as it was, so
+    # that sync can still be continued.
 
     if not blocker:
         outcome = _sync_with_update_refs(state)

@@ -584,3 +584,33 @@ func TestSyncAgainAfterTwoStopsKeepsADroppedParentCommit(t *testing.T) {
 		t.Fatalf("B was pushed: %s", got)
 	}
 }
+
+// A fresh gx sync deleted the stopped sync's state before it started, then
+// failed with "Nothing was changed.": --continue was gone, and the next sync
+// pushed a2 again.
+func TestSyncThatChangesNothingKeepsAStoppedSync(t *testing.T) {
+	work := stopInBAfterPushingA(t)
+	statePath := filepath.Join(work, ".git", "gx", "sync_state.json")
+	saved, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(work, ".git", "index.lock")
+	if err := os.WriteFile(lock, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = runGx(t, work, "sync", "--no-fetch")
+	os.Remove(lock)
+	if err == nil {
+		t.Fatal("expected the locked index to stop the sync")
+	}
+	if now, _ := os.ReadFile(statePath); string(now) != string(saved) {
+		t.Fatalf("the saved state changed:\n%s", now)
+	}
+	if err := runGx(t, work, "sync", "--no-fetch"); err == nil {
+		t.Fatalf("expected B to conflict; B is %s", subjects(t, work, "main..B"))
+	}
+	if got := gitT(t, work, "diff", "--name-only", "--diff-filter=U"); got != "a2.txt" {
+		t.Fatalf("conflicts in %q", got)
+	}
+}

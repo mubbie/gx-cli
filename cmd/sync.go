@@ -441,7 +441,10 @@ func runSync(cmd *cobra.Command, args []string) error {
 
 	// Before rewriting anything, note which remote tips each branch already contains.
 	state.Leases = git.IntegratedRemoteTips("origin", heads, syncBranches)
-	clearSyncState()
+	// A saved state of an earlier stopped sync stays until this run has
+	// changed something: then it saves its own state (stopped) or clears
+	// it (done). A run that fails with nothing changed leaves it as it was,
+	// so that sync can still be continued.
 
 	var ok bool
 	if blocker == "" {
@@ -710,7 +713,6 @@ func syncStopped(cfg *stack.Config, state *syncState) error {
 		if state.resumed {
 			fmt.Println("  Fix the problem above, then run: gx sync --continue")
 		} else {
-			clearSyncState()
 			if err := restoreOriginal(state); err != nil {
 				ui.PrintWarning(err.Error())
 			}
@@ -887,10 +889,10 @@ func reportUnexpected(state *syncState, err error) {
 	state.failed = true
 	restored, kept, left := restoreOldHeads(state)
 	state.forget()
-	// A --continue that put every branch back where it found them leaves the
-	// repo as the saved state describes it, so the state is kept: the run
-	// changed nothing, and gx sync starts afresh either way.
-	keep := state.resumed && len(kept) == 0 && len(left) == 0
+	// A run that put every branch back where it found them changed nothing,
+	// so a saved state is kept: for --continue it still describes the repo,
+	// and for a fresh sync it is the earlier stopped sync, untouched.
+	keep := len(kept) == 0 && len(left) == 0
 	if !keep {
 		clearSyncState()
 	}
@@ -911,7 +913,7 @@ func reportUnexpected(state *syncState, err error) {
 		}
 		fmt.Println("  (use git reset --keep <commit> for the branch you are on)")
 	}
-	if keep {
+	if keep && state.resumed {
 		fmt.Println("  The stopped sync is kept: run gx sync --continue again, or gx sync to start over.")
 	}
 	if err := restoreOriginal(state); err != nil {

@@ -2447,6 +2447,92 @@ def test_sync_again_after_a_stop_in_the_parent_keeps_its_plan_for_the_child(tmp_
         assert r.git("rev-parse", "B") == r.git("rev-parse", "B", cwd=r.origin)
 
 
+def _stopped_in_b_of_three(r: Repo) -> None:
+    """main -> A -> B -> C: the sync pushes A and stops in B, which conflicts with main."""
+    r.branch("A", "main", "a1")
+    r.branch("B", "A")
+    r.commit("b1", "cf.txt", "from B\n")
+    r.branch("C", "B", "c1")
+    r.stack({"A": "main", "B": "A", "C": "B"})
+    r.push("A", "B", "C")
+    r.git("checkout", "-q", "main")
+    r.commit("m2", "cf.txt", "from main\n")
+    r.push("main")
+    r.git("checkout", "-q", "C")
+
+
+def _resolve_then_refuse_rebases(r: Repo) -> None:
+    _resolve_cf(r)
+    hook = r.work / ".git" / "hooks" / "pre-rebase"
+    hook.write_text("#!/bin/sh\necho 'rebasing is blocked here' >&2\nexit 1\n")
+    hook.chmod(0o755)
+
+
+def _resolve_then_lock_the_index(r: Repo) -> None:
+    _resolve_cf(r)
+    r.git("checkout", "-q", "C")
+    (r.work / ".git" / "index.lock").write_text("")
+
+
+@pytest.mark.parametrize("block, unblock", [
+    (_resolve_then_refuse_rebases, lambda r: (r.work / ".git" / "hooks" / "pre-rebase").unlink()),
+    (_resolve_then_lock_the_index, lambda r: (r.work / ".git" / "index.lock").unlink()),
+], ids=["hook", "index-lock"])
+def test_sync_that_changes_nothing_keeps_a_stopped_sync(tmp_path, block, unblock):
+    # A fresh gx sync deleted the saved state of the stopped one before it
+    # started, then failed with "Nothing was changed.": gx sync --continue
+    # said there was no stopped sync.
+    go, py = both(tmp_path, _stopped_in_b_of_three, ["sync", "--no-fetch"])
+    saved = {}
+    for res in (go, py):
+        saved[res.repo.work] = res.snap["sync_state"]
+        assert saved[res.repo.work]["stopped_at"] == "B", res.out
+    go, py = again(go, py, ["sync", "--no-fetch"], before=block)
+    for res in (go, py):
+        assert res.code == 1 and "Nothing was changed." in res.out, res.out
+        assert res.snap["sync_state"] == saved[res.repo.work]
+    go, py = again(go, py, ["sync", "--continue", "--no-fetch"], before=unblock)
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0 and "Stack sync complete." in res.out, res.out
+        assert r.subjects("C", "main") == ["c1", "b1", "a1"]
+        assert res.snap["sync_state"] is None
+
+
+def test_sync_that_changes_nothing_keeps_what_a_stop_knew(tmp_path):
+    # With the saved state deleted by a sync that then changed nothing, the
+    # next sync planned B from the parent_head recorded before the first one
+    # and pushed the commit dropped from A since.
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1", "a2")
+        r.branch("B", "A")
+        r.commit("b1", "cf.txt", "from B\n")
+        r.stack({"A": "main", "B": "A"})
+        r.push("A", "B")
+        r.git("checkout", "-q", "main")
+        r.commit("m2", "cf.txt", "from main\n")
+        r.push("main")
+        r.git("checkout", "-q", "B")
+
+    def drop_a2_and_refuse_rebases(r: Repo) -> None:
+        _resolve_and_drop_a2(r)
+        hook = r.work / ".git" / "hooks" / "pre-rebase"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch"])
+    go, py = again(go, py, ["sync", "--no-fetch"], before=drop_a2_and_refuse_rebases)
+    for res in (go, py):
+        assert res.code == 1 and "Nothing was changed." in res.out, res.out
+    go, py = again(go, py, ["sync", "--no-fetch"],
+                   before=lambda r: (r.work / ".git" / "hooks" / "pre-rebase").unlink())
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert r.subjects("B", "main") == ["b1", "a1"], res.out
+        assert r.git("rev-parse", "B") == r.git("rev-parse", "B", cwd=r.origin)
+
+
 def test_sync_continue_checks_worktrees_like_a_fresh_sync(tmp_path):
     def abort_and_lock_b(r: Repo) -> None:
         r.git("rebase", "--abort")
