@@ -10,7 +10,7 @@ from typing import Optional
 import typer
 from rich.markup import escape
 
-from gx.commands.sync import _handle_rebase_failure, _trunk_names
+from gx.commands.sync import _handle_rebase_failure
 from gx.utils.display import (
     confirm_action,
     console,
@@ -43,7 +43,6 @@ from gx.utils.stack import (
     get_landed_parent,
     get_parent,
     get_parent_head,
-    load_stack_config,
     record_relationship,
 )
 
@@ -89,11 +88,10 @@ def retarget(
         raise typer.Exit(1)
 
     old_parent = get_parent(branch) or ""
-    trunk = new_target in _trunk_names(load_stack_config())
     landed_parent = get_landed_parent(branch)
-    plan = _plan(branch, new_target, old_parent, get_parent_head(branch) or "", landed_parent, trunk)
+    plan = _plan(branch, new_target, old_parent, get_parent_head(branch) or "", landed_parent)
     if plan.nothing:
-        print_info(f"{branch} is already based on {new_target}. Nothing to do.")
+        _print_nothing_to_do(branch, new_target, landed_parent, plan)
         raise typer.Exit(0)
     shown_parent = old_parent or plan.fork[:7]
     if old_parent == new_target:
@@ -146,11 +144,16 @@ def retarget(
     run_git(["fetch", "origin"], check=False)
     # The fetch may have moved origin/<target>.
     plan = plan.onto(new_target)
+    if plan.nothing:
+        _print_nothing_to_do(branch, new_target, landed_parent, plan)
+        raise typer.Exit(0)
     base_name, base = plan.base_name, plan.base
     old_head = run_git(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], check=False)
     leases = integrated_remote_tips(get_local_branch_heads(), [branch])
 
+    done = "Rebased and pushed"
     if plan.in_place():
+        done = "Pushed"
         # Rebasing it where it is would only flatten its merges.
         console.print(f"  {branch} already is on {base_name}, no rebase needed.", markup=False)
     else:
@@ -169,7 +172,7 @@ def retarget(
 
     push_error = force_push_branches([branch], expect=leases).get(branch)
     if push_error is None:
-        print_success(f"Rebased and pushed {branch}")
+        print_success(f"{done} {branch}")
     else:
         print_error(f"Rebased but failed to push: {push_error}")
 
@@ -209,6 +212,7 @@ class _Plan:
     fork: str = ""  # commits after this are the branch's own and get moved
     base: str = ""  # SHA of what they are moved onto
     base_name: str = ""  # origin/<target> or <target>
+    landed: str = ""  # tip of the deleted parent that the target must contain
     nothing: bool = False  # the branch already is stacked on the target
 
     def onto(self, target: str) -> _Plan:
@@ -219,17 +223,28 @@ class _Plan:
         """
         base_name, ref = _retarget_base(target)
         base = run_git(["rev-parse", "--verify", "-q", ref], check=False)
+        # Moving the branch there would drop commits the target doesn't have.
+        nothing = self.nothing or bool(self.landed and not integrated(base, self.landed))
         fork = self.fork
         if fork != base and is_ancestor(base, self.tip) and is_ancestor(fork, base):
             fork = base
-        return replace(self, fork=fork, base=base, base_name=base_name)
+        return replace(self, fork=fork, base=base, base_name=base_name, nothing=nothing)
 
     def in_place(self) -> bool:
         """Whether the branch already has its own commits on top of the base, so there is nothing to rebase."""
         return self.fork == self.base and is_ancestor(self.base, self.tip)
 
 
-def _plan(branch: str, target: str, old_parent: str, parent_head: str, landed_parent: str, trunk: bool) -> _Plan:
+def _print_nothing_to_do(branch: str, target: str, landed_parent: str, plan: _Plan) -> None:
+    if plan.landed:
+        print_info(
+            f"{plan.base_name} doesn't have the commits of {landed_parent}, so {branch} keeps them. "
+            f"If they aren't pushed yet, push {target} first."
+        )
+    print_info(f"{branch} is already based on {target}. Nothing to do.")
+
+
+def _plan(branch: str, target: str, old_parent: str, parent_head: str, landed_parent: str) -> _Plan:
     """Work out which commits of branch are its own and what to move them onto.
 
     The branch's own commits are those after its old parent's tip or the
@@ -241,8 +256,9 @@ def _plan(branch: str, target: str, old_parent: str, parent_head: str, landed_pa
     When the target already is the branch's parent, there is nothing to do
     unless gx moved the branch there because its old parent landed and was
     deleted (landed_parent), and the branch wasn't synced or retargeted since.
-    parent_head then is that parent's tip. A target other than a trunk may
-    have lost those commits again, and the branch is to keep them then.
+    parent_head then is that parent's tip. The branch keeps its commits when
+    the target, as it is on the remote, doesn't have them: the local one it
+    was merged into wasn't pushed, or the remote one was reset.
     """
     plan = _Plan(run_git(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], check=False)).onto(target)
     tip, base = plan.tip, plan.base
@@ -252,9 +268,11 @@ def _plan(branch: str, target: str, old_parent: str, parent_head: str, landed_pa
     tip_ok, head_ok = is_ancestor(old_parent_tip, tip), is_ancestor(parent_head, tip)
     fork = ""
     if old_parent == target:
-        if not landed_parent or (head_ok and not trunk and not integrated(base, parent_head)):
+        if not landed_parent:
             return replace(plan, nothing=True)
-        fork = parent_head if head_ok else run_git(["merge-base", tip, base], check=False)
+        if head_ok:
+            return replace(plan, fork=parent_head, landed=parent_head).onto(target)
+        fork = run_git(["merge-base", tip, base], check=False)
     elif head_ok and not (tip_ok and is_ancestor(parent_head, old_parent_tip)):
         fork = parent_head
     elif tip_ok:

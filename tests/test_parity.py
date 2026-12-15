@@ -1489,6 +1489,86 @@ def test_retarget_after_nuking_a_merged_parent_finishes_after_a_conflict(tmp_pat
     _has_commits(go, py, "B", ["b1"])
 
 
+def _keeps_a(go: Result, py: Result, target: str) -> None:
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0 and "Nothing to do" in res.out, res.out
+        assert f"origin/{target} doesn't have the commits of A, so B keeps them" in " ".join(res.out.split()), res.out
+        assert r.git("show", "B:a1.txt") and r.git("show", "B:a1.txt", cwd=r.origin)
+
+
+def test_retarget_keeps_the_commits_of_a_parent_merged_into_an_unpushed_main(tmp_path):
+    # A is only in the local main. origin/main is the base, so B lost A's work.
+    def setup(r: Repo) -> None:
+        _squash_merge_parent(r)
+        r.git("push", "-q", "--force", "origin", "main~1:refs/heads/main")
+
+    go, py = _nuke_a(*both(tmp_path, setup, ["parent"]))
+    go, py = again(go, py, ["retarget", "B", "main"], "y\n")
+    _keeps_a(go, py, "main")
+    go, py = again(go, py, ["retarget", "B", "main"], "y\n", before=lambda r: r.git("push", "-q", "origin", "main"))
+    _has_commits(go, py, "B", ["b1"])
+
+
+def test_retarget_checks_for_the_merged_parent_after_fetching(tmp_path):
+    # A was merged into P on the remote, and P was then reset there. Only the
+    # fetch in gx retarget shows that, and B is the last branch with a1.
+    def setup(r: Repo) -> None:
+        r.branch("P", "main", "p1")
+        r.branch("A", "P", "a1")
+        r.branch("B", "A", "b1")
+        r.stack({"P": "main", "A": "P", "B": "A"})
+        r.push("P", "A", "B")
+        r.git("checkout", "-q", "--detach", "P")
+        r.git("merge", "-q", "--squash", "A")
+        r.git("commit", "-q", "-m", "A (squashed)")
+        r.git("push", "-q", "origin", "HEAD:refs/heads/P")
+        r.git("fetch", "-q", "origin")
+
+    go, py = _nuke_a(*both(tmp_path, setup, ["parent"]))
+    assert go.snap["stack"]["B"]["landed_parent"] == "A"
+
+    def reset_remote(r: Repo) -> None:
+        r.git("update-ref", "refs/heads/P", "refs/heads/P~1", cwd=r.origin)
+
+    go, py = again(go, py, ["retarget", "B", "P"], "y\n", before=reset_remote)
+    _keeps_a(go, py, "P")
+
+
+def test_nuking_a_merged_stack_by_pattern_removes_parents_first(tmp_path):
+    # feat/a sorts before its parent feat/z, so a1 counted as not merged.
+    def setup(r: Repo) -> None:
+        r.branch("feat/z", "main", "z1")
+        r.branch("feat/a", "feat/z", "a1")
+        r.branch("B", "feat/a", "b1")
+        r.stack({"feat/z": "main", "feat/a": "feat/z", "B": "feat/a"})
+        r.push("feat/z", "feat/a", "B")
+        r.git("checkout", "-q", "main")
+        for b in ("feat/z", "feat/a"):
+            r.git("merge", "-q", "--squash", b)
+            r.git("commit", "-q", "-m", f"{b} (squashed)")
+        r.commit("later", "a1.txt", "changed later\n")
+        r.push("main")
+
+    go, py = both(tmp_path, setup, ["nuke", "feat/*", "--yes"], "y\n")
+    assert go.code == 0 and go.snap["stack"]["B"]["landed_parent"] == "feat/a", go.out
+    go, py = again(go, py, ["retarget", "B", "main"], "y\n")
+    _has_commits(go, py, "B", ["b1"])
+
+
+@pytest.mark.parametrize("value", [123, True, False, [], ["A"]])
+def test_landed_parent_of_a_wrong_type_is_refused(tmp_path, value):
+    def setup(r: Repo) -> None:
+        _retarget_stack(r)
+        path = r.work / ".git" / "gx" / "stack.json"
+        data = json.loads(path.read_text())
+        data["branches"]["B"]["landed_parent"] = value
+        path.write_text(json.dumps(data))
+
+    go, py = both(tmp_path, setup, ["retarget", "B", "main"], "y\n")
+    assert go.code == 1 and py.code == 1
+
+
 def test_sync_clears_the_landed_parent(tmp_path):
     go, py = _nuke_a(*both(tmp_path, _squash_merge_parent, ["parent"]))
     go, py = again(go, py, ["sync"], before=lambda r: r.git("checkout", "-q", "B"))

@@ -109,6 +109,9 @@ func runNuke(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	if cfg, err := stack.Load(); err == nil {
+		branches = cfg.ParentsFirst(branches)
+	}
 	for _, b := range branches {
 		flag := "-d"
 		if !mergedSet[b] {

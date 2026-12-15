@@ -359,6 +359,24 @@ func sortedNames(m map[string]*BranchMeta) []string {
 	return names
 }
 
+// ParentsFirst sorts names so that a branch comes after the ones it is
+// stacked on. Removed in that order, a child is always moved onto a branch
+// that is still there, where the check for landed commits can look.
+func (c *Config) ParentsFirst(names []string) []string {
+	depth := make(map[string]int, len(names))
+	for _, name := range names {
+		depth[name] = len(c.StackChainOf(name))
+	}
+	sorted := append([]string(nil), names...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if depth[sorted[i]] != depth[sorted[j]] {
+			return depth[sorted[i]] < depth[sorted[j]]
+		}
+		return sorted[i] < sorted[j]
+	})
+	return sorted
+}
+
 // CleanDeleted removes entries for branches that no longer exist locally,
 // re-parenting their children (see RemoveBranch).
 func CleanDeleted() error {
@@ -382,19 +400,7 @@ func CleanDeleted() error {
 	if len(gone) == 0 {
 		return nil
 	}
-	// Parents first, so a child is always moved onto a branch that exists (or
-	// will be handled next) and the check for landed commits can look at it.
-	depth := make(map[string]int, len(gone))
-	for _, name := range gone {
-		depth[name] = len(cfg.StackChainOf(name))
-	}
-	sort.Slice(gone, func(i, j int) bool {
-		if depth[gone[i]] != depth[gone[j]] {
-			return depth[gone[i]] < depth[gone[j]]
-		}
-		return gone[i] < gone[j]
-	})
-	for _, name := range gone {
+	for _, name := range cfg.ParentsFirst(gone) {
 		cfg.removeBranch(name, landedIn)
 	}
 	return cfg.Save()

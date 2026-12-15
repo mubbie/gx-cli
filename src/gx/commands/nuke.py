@@ -28,7 +28,7 @@ from gx.utils.git import (
     run_git,
     time_ago,
 )
-from gx.utils.stack import get_configured_trunk
+from gx.utils.stack import get_configured_trunk, load_stack_config, parents_first
 
 
 def _get_local_branches() -> list[str]:
@@ -283,8 +283,9 @@ def nuke(
 
     # Delete
     failed = False
-    for info in infos:
-        name = info["name"]
+    by_name = {info["name"]: info for info in infos}
+    for name in parents_first(load_stack_config(), list(by_name)):
+        info = by_name[name]
         if info["local"]:
             try:
                 flag = "-d" if info["merged"] else "-D"

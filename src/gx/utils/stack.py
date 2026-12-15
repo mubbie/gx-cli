@@ -94,6 +94,8 @@ def load_stack_config() -> dict:
                 parent = entry.get("parent") if key == "branches" and isinstance(entry, dict) else entry
                 if not isinstance(parent, str) or not parent or (key == "branches" and not isinstance(entry, dict)):
                     raise ValueError(f"invalid parent for {child}")
+                if key == "branches" and not isinstance(entry.get("landed_parent"), (str, type(None))):
+                    raise ValueError(f"invalid landed_parent for {child}")
         data = _migrate_config(data)
         if "branches" not in data:
             data["branches"] = {}
@@ -356,17 +358,21 @@ def remove_branch(branch: str) -> None:
     save_stack_config(config)
 
 
+def parents_first(config: dict, names: list[str]) -> list[str]:
+    """Sort names so that a branch comes after the ones it is stacked on.
+
+    Removed in that order, a child is always moved onto a branch that is
+    still there, where the check for landed commits can look.
+    """
+    return sorted(names, key=lambda b: (len(_chain(config["branches"], b)), b))
+
+
 def clean_deleted_branches() -> None:
     """Remove entries for branches that no longer exist locally (re-parenting children)."""
     config = load_stack_config()
     output = run_git(["for-each-ref", "--format=%(refname)", "refs/heads/"], check=False)
     existing = {ref[len("refs/heads/"):] for ref in output.splitlines() if ref.startswith("refs/heads/")}
-    # Parents first, so a child is always moved onto a branch that exists (or
-    # will be handled next) and the check for landed commits can look at it.
-    gone = sorted(
-        (b for b in config["branches"] if b not in existing),
-        key=lambda b: (len(_chain(config["branches"], b)), b),
-    )
+    gone = parents_first(config, [b for b in config["branches"] if b not in existing])
     for branch in gone:
         _remove_from_config(config, branch, _landed_in)
     if gone:
