@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 
 import pytest
@@ -15,7 +16,10 @@ runner = CliRunner()
 
 
 def git(cwd, *args):
-    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    # The caller's editor (GIT_EDITOR overrides core.editor) must not run,
+    # e.g. for rebase --continue.
+    env = {**os.environ, "GIT_EDITOR": "true"}
+    r = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True)
     assert r.returncode == 0, f"git {args}: {r.stderr}"
     return r.stdout.strip()
 
@@ -411,7 +415,7 @@ def _stop_in_b_after_pushing_a(repo):
     assert result.exit_code == 1 and "Sync stopped at B." in result.output, result.output
     (repo / "cf.txt").write_text("resolved\n")
     git(repo, "add", "cf.txt")
-    git(repo, "-c", "core.editor=true", "rebase", "--continue")
+    git(repo, "rebase", "--continue")
 
 
 def test_sync_again_after_two_stops_keeps_a_dropped_parent_commit(repo):
