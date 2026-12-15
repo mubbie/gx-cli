@@ -80,10 +80,17 @@ jobs:
 
   # Run the Go and Python CLIs against identical repos and compare the results.
   parity:
+    name: parity (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Starting git is several times slower on the macOS runners, so they
+        # run fewer of the randomized tests.
+        include:
+          - os: ubuntu-latest
+            seeds: 50
+          - os: macos-latest
+            seeds: 8
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v5
@@ -94,6 +101,7 @@ jobs:
           python-version: "3.12"
       - run: go build -o "$RUNNER_TEMP/gx-go" .
       - run: pip install -e ".[dev]"
-      - run: python -m pytest tests/test_parity.py tests/test_sync_invariants.py -v
+      - run: python -m pytest tests/test_parity.py tests/test_sync_invariants.py -v -n auto
         env:
+          GX_SYNC_SEEDS: ${{ matrix.seeds }}
           GX_GO_BIN: ${{ runner.temp }}/gx-go
