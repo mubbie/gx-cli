@@ -13,8 +13,11 @@ sync is done or refused.
 After every step it checks that
 
 - no commit the user made is lost from the local branches;
-- no commit the user amended or dropped comes back on a branch gx changed, or
-  on any branch, local or remote, once the sync is done;
+- a plain gx sync keeps, on every branch, all the commits that were above its
+  parent's tip. A commit the user took off the parent may come back that way:
+  gx can't tell it from one moved to the child on purpose;
+- gx sync --continue brings back no commit the user amended or dropped since
+  the sync stopped, on a branch it changed or, once it is done, on any;
 - a gx sync that git refuses to start a rebase for changes nothing, and keeps
   the state of the sync that stopped before it;
 - nothing at or after the branch the sync stopped in is pushed;
@@ -25,16 +28,22 @@ After every step it checks that
 
 A second test (test_sync_after_rework) covers a stopped sync that is never
 continued: the user finishes or abandons it by hand, then splits, renames,
-nukes, deletes and recreates branches, retargets or stacks them, and runs a
-plain gx sync much later, up to three times over. There it checks that every
-branch, local or pushed, keeps every commit the user made on it or moved to
-it. Only a commit at or below the parent_head stack.json has for the branch may
-go: that one is the parent's, whatever sync was stopped before.
+nukes, deletes and recreates branches, moves a commit to a branch's existing
+child, retargets or stacks them, and runs a plain gx sync much later, up to
+three times over. There it checks that every branch, local or pushed, keeps
+every commit the user made on it or moved to it. Only gx retarget onto another
+parent may drop one, when it is at or below the branch's parent_head in
+stack.json: that one counts as the old parent's.
 
 Like the parity tests it needs GX_GO_BIN. GX_SYNC_SEEDS sets how many seeds run
 (default 25) and GX_SYNC_SEED_START the first one:
 
     GX_GO_BIN=/tmp/gx-go GX_SYNC_SEEDS=500 python -m pytest tests/test_sync_invariants.py -n 8
+
+With GX_BASE_BIN set to another build of the Go CLI, such as the last release,
+each plain gx sync and gx retarget also runs with that build on a copy of the
+repo: no branch may lose a commit it had that the other build keeps there,
+unless a branch below it has the same change (in an amended commit, say).
 
 A seed that ever fails goes into REGRESSION_SEEDS, so it keeps running.
 """
@@ -44,6 +53,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import shutil
 import subprocess
 from dataclasses import dataclass, field
 
@@ -53,18 +63,13 @@ from tests.test_parity import GO_BIN, Repo, run_gx
 
 pytestmark = pytest.mark.skipif(not GO_BIN, reason="GX_GO_BIN not set (path to a built Go gx binary)")
 
+BASE_BIN = os.environ.get("GX_BASE_BIN", "")
 SEED_START = int(os.environ.get("GX_SYNC_SEED_START", "0"))
 SEED_COUNT = int(os.environ.get("GX_SYNC_SEEDS", "25"))
-# Seeds that found a bug, kept whatever the range above. 33, 47 and 73 reset
-# the stopped branch's parent after an --update-refs stop, and its dropped
-# commit was force-pushed again. In 36, 114 and 155 the user resolved the
-# stopped branch, reset its pushed parent and ran gx sync again, which took the
-# parent's dropped commit for one of the branch's own.
-FIRST_REGRESSION_SEEDS = (33, 36, 47, 73, 114, 155)
-# In 194 and 383 the sync stopped in A, the user finished A's rebase and
-# dropped its top commit, and the next gx sync (in 383 after another stop)
-# forgot where B's own commits start: it pushed the dropped commit with B.
-REGRESSION_SEEDS: list[int] = [*FIRST_REGRESSION_SEEDS, 194, 383]
+# Seeds that found a bug, kept whatever the range above. They reset the stopped
+# branch's parent after an --update-refs stop, and gx sync --continue
+# force-pushed its dropped commit again.
+REGRESSION_SEEDS = (33, 47, 73)
 MAX_CONTINUES = 6
 
 ACTIONS = (
@@ -81,7 +86,7 @@ class Model:
     parents: dict[str, str]
     alive: set[str] = field(default_factory=set)  # subjects that must stay on some local branch
     may_vanish: set[str] = field(default_factory=set)  # already on main: a rebase drops them
-    dropped: set[str] = field(default_factory=set)  # amended or reset away by the user
+    dropped: set[str] = field(default_factory=set)  # amended or reset away since the last plan gx sync made
     stopped: str = ""  # the branch the sync last stopped in
     counter: int = 0
 
@@ -97,6 +102,7 @@ class Pair:
         self.repos = {impl: Repo(tmp_path / impl).init() for impl in ("go", "py")}
         self.seed = seed
         self.log: list[str] = []
+        self.base = tmp_path / "base"
 
     @property
     def go(self) -> Repo:
@@ -107,6 +113,7 @@ class Pair:
             fn(r)
 
     def gx(self, args: list[str], stdin: str = "") -> dict[str, tuple[int, str, dict]]:
+        kept = self.base_keeps(args, stdin) if BASE_BIN and "--continue" not in args else {}
         out = {}
         for impl, r in self.repos.items():
             before = r.snapshot()
@@ -118,7 +125,39 @@ class Pair:
         assert gc == pc, f"exit status differs: go={gc} py={pc}\n{ctx}"
         for key in sorted(set(gsnap) | set(psnap)):
             assert gsnap.get(key) == psnap.get(key), f"{key} differs\ngo: {gsnap.get(key)}\npy: {psnap.get(key)}\n{ctx}"
+        for branch, commits in kept.items():
+            have = branch_subjects(self.go, branch)
+            lost = [s for s, sha in commits.items() if s not in have and not change_below(self.go, sha, branch)]
+            assert not lost, f"{branch} lost {sorted(lost)}, which {BASE_BIN} keeps\n{ctx}"
         return out
+
+    def base_keeps(self, args: list[str], stdin: str) -> dict[str, dict[str, str]]:
+        """Per branch, the commits (subject: SHA) it still has after BASE_BIN ran the same command, if that worked.
+
+        A commit the old parent still has doesn't count for gx retarget.
+        """
+        if args[0] not in ("sync", "retarget"):
+            return {}
+        shutil.rmtree(self.base, ignore_errors=True)
+        shutil.copytree(self.go.base, self.base, symlinks=True)
+        r = Repo(self.base)
+        r.git("remote", "set-url", "origin", str(r.origin))
+        branches = r.git("for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads").splitlines()
+        had = {}
+        for b in branches:
+            log = r.git("log", "--format=%s%x09%H", f"refs/heads/{b}").splitlines()
+            had[b] = {ln.split("\t")[0]: ln.split("\t")[1] for ln in log}
+        if args[0] == "retarget":
+            meta = r.snapshot().get("stack", {}).get(args[1])
+            if meta and meta["parent"] != args[2]:
+                for subject in had.get(meta["parent"], {}):
+                    had[args[1]].pop(subject, None)
+        res = subprocess.run([BASE_BIN, *args], cwd=r.work, env=r.env, input=stdin,
+                             capture_output=True, text=True, encoding="utf-8")
+        if res.returncode != 0 or rebasing(r):
+            return {}
+        after = {b: branch_subjects(r, b) for b in branches}
+        return {b: {s: sha for s, sha in commits.items() if s in after[b]} for b, commits in had.items()}
 
     def context(self, extra: str = "") -> str:
         return f"seed {self.seed}\n" + "\n".join(self.log) + ("\n" + extra if extra else "")
@@ -126,6 +165,22 @@ class Pair:
 
 def git_ok(r: Repo, *args: str) -> bool:
     return subprocess.run(["git", *args], cwd=r.work, env=r.env, capture_output=True).returncode == 0
+
+
+def branch_subjects(r: Repo, branch: str) -> set[str]:
+    return set(r.git("log", "--format=%s", f"refs/heads/{branch}", check=False).splitlines())
+
+
+def same_files(r: Repo, sha: str, branch: str) -> bool:
+    """Whether branch has the files commit sha changes just as sha left them."""
+    files = r.git("diff-tree", "-r", "--no-commit-id", "--name-only", sha).splitlines()
+    return git_ok(r, "diff", "--quiet", sha, f"refs/heads/{branch}", "--", *files)
+
+
+def change_below(r: Repo, sha: str, branch: str) -> bool:
+    """Whether some branch that branch contains has the change of commit sha."""
+    below = r.git("for-each-ref", "--format=%(refname:lstrip=2)", f"--merged=refs/heads/{branch}", "refs/heads")
+    return any(same_files(r, sha, b) for b in below.splitlines())
 
 
 def local_subjects(r: Repo) -> set[str]:
@@ -149,7 +204,7 @@ def refs(snap: dict, key: str) -> dict[str, str]:
 def plan_stack(rng: random.Random, more: random.Random | None) -> dict:
     """The stack to build.
 
-    Choices added after the first regression seeds were found come from more,
+    Choices added after the regression seeds were found come from more,
     so rng picks what it always did; without more they are left out.
     """
     names = ["A", "B", "C", "D"][: rng.randint(2, 4)]
@@ -336,8 +391,10 @@ def act(pair: Pair, model: Model, rng: random.Random) -> str:
                     r.git("checkout", "-q", target)
                     r.git("reset", "-q", "--hard", "HEAD~1")
                 pair.each(reset)
-            model.dropped.add(top)
-            model.alive.discard(top)
+            # A second copy of a commit its parent still has isn't gone.
+            if top not in branch_subjects(go, target) | branch_subjects(go, model.parents[target]):
+                model.dropped.add(top)
+                model.alive.discard(top)
             desc += f" {target} (drops {top})"
     elif action.endswith("switch") and not rebasing(go):
         target = rng.choice(existing(go, model.chain))
@@ -362,7 +419,33 @@ def act(pair: Pair, model: Model, rng: random.Random) -> str:
 # Invariants
 # ---------------------------------------------------------------------------
 
-def check(pair: Pair, model: Model, out: dict, refused_ok: bool) -> str:
+def above_parent(r: Repo, parents: dict[str, str]) -> dict[str, list[tuple[str, str]]]:
+    """Per branch, the commits above its parent's tip, as (SHA, subject): what a plain gx sync must keep."""
+    out = {}
+    for branch, parent in parents.items():
+        log = r.git("log", "--no-merges", "--format=%H %s", f"refs/heads/{branch}", "--not", f"refs/heads/{parent}",
+                    "refs/heads/main", check=False)
+        out[branch] = [(ln.split(" ", 1)[0], ln.split(" ", 1)[1]) for ln in log.splitlines()]
+    return out
+
+
+def check_kept(r: Repo, above: dict[str, list[tuple[str, str]]], parents: dict[str, str], ctx: str) -> None:
+    """Check that every branch, local and on the remote, has the commits of above, or its parent their content."""
+    for branch, commits in above.items():
+        for where, cwd in (("", r.work), ("origin ", r.origin)):
+            tip = r.git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", cwd=cwd, check=False)
+            if not tip or (cwd == r.origin and tip != r.git("rev-parse", f"refs/heads/{branch}")):
+                continue  # not pushed
+            have = set(r.git("log", "--format=%s", tip).splitlines())
+            for sha, subject in commits:
+                if subject in have:
+                    continue
+                # git drops a commit that changes nothing on top of the parent.
+                assert same_files(r, sha, parents[branch]), (
+                    f"{where}{branch} lost {subject}, which was above its parent\n{ctx}")
+
+
+def check(pair: Pair, model: Model, out: dict, refused_ok: bool, resumed: bool = False) -> str:
     """Check every invariant after one gx run; returns "done", "stopped" or "refused"."""
     code, text, before, after = out["go"]
     ctx = pair.context(text)
@@ -385,6 +468,10 @@ def check(pair: Pair, model: Model, out: dict, refused_ok: bool) -> str:
     have = local_subjects(r)
     lost = model.alive - model.may_vanish - have
     assert not lost, f"lost {sorted(lost)}\n{ctx}"
+
+    # A plain sync plans every branch afresh: what it finds above the parent is the branch's own.
+    if not resumed and outcome != "refused":
+        model.dropped.clear()
 
     # No dropped commit comes back on a branch gx changed, locally or remotely.
     local_before, local_after = refs(before, "refs"), refs(after, "refs")
@@ -446,25 +533,33 @@ def set_hook(r: Repo, on: bool) -> None:
         hook.unlink()
 
 
+def plain_sync(pair: Pair, model: Model, args: list[str], refused_ok: bool) -> str:
+    parents = {b: model.parents[b] for b in existing(pair.go, model.chain[1:])
+               if git_ok(pair.go, "rev-parse", "--verify", "-q", f"refs/heads/{model.parents[b]}")}
+    above = above_parent(pair.go, parents)
+    out = pair.gx(args)
+    check_kept(pair.go, above, parents, pair.context(out["go"][1]))
+    return check(pair, model, out, refused_ok)
+
+
 def sync_again(pair: Pair, model: Model, more: random.Random | None, sync: list[str]) -> str:
     """Run gx sync after a stop; sometimes git first refuses every rebase, which must change nothing."""
     if more is not None and more.random() < 0.3:
         pair.each(lambda r: set_hook(r, True))
         pair.log.append("user: runs gx sync, git refuses to rebase")
-        out = pair.gx(sync)
+        outcome = plain_sync(pair, model, sync, refused_ok=True)
         pair.each(lambda r: set_hook(r, False))
-        outcome = check(pair, model, out, refused_ok=True)
-        assert outcome in ("refused", "done"), pair.context(out["go"][1])
+        assert outcome in ("refused", "done"), pair.context()
         if outcome == "done":
             return outcome
         pair.log.append("user: runs gx sync again")
-    return check(pair, model, pair.gx(sync), refused_ok=True)
+    return plain_sync(pair, model, sync, refused_ok=True)
 
 
 def run_episode(tmp_path, seed: int) -> list[str]:
     rng = random.Random(seed)
-    # The first regression seeds replay exactly what found their bug.
-    more = None if seed in FIRST_REGRESSION_SEEDS else random.Random(f"more {seed}")
+    # The regression seeds replay exactly what found their bug.
+    more = None if seed in REGRESSION_SEEDS else random.Random(f"more {seed}")
     plan = plan_stack(rng, more)
     pair = Pair(tmp_path, seed)
     pair.each(lambda r: build(r, plan))
@@ -474,7 +569,7 @@ def run_episode(tmp_path, seed: int) -> list[str]:
     model.may_vanish = {f"{n} up" for n in plan["names"] if plan["upstream"][n]}
 
     sync = ["sync", "--no-fetch", *model.chain]
-    outcomes = [check(pair, model, pair.gx(sync), refused_ok=False)]
+    outcomes = [plain_sync(pair, model, sync, refused_ok=False)]
     for _ in range(MAX_CONTINUES):
         if outcomes[-1] == "done":
             break
@@ -485,7 +580,7 @@ def run_episode(tmp_path, seed: int) -> list[str]:
             if rng.random() < 0.7:
                 pair.each(lambda r: git_ok(r, "rebase", "--abort") if rebasing(r) else None)
             pair.log.append("user: runs gx sync again")
-            outcomes.append(check(pair, model, pair.gx(sync), refused_ok=True))
+            outcomes.append(plain_sync(pair, model, sync, refused_ok=True))
             continue
         roll = more.random() if more is not None else 1.0
         if roll < 0.25:
@@ -499,7 +594,8 @@ def run_episode(tmp_path, seed: int) -> list[str]:
             pair.log.append("user: runs gx sync again")
             outcomes.append(sync_again(pair, model, more, sync))
         else:
-            outcomes.append(check(pair, model, pair.gx(["sync", "--continue", "--no-fetch"]), refused_ok=True))
+            out = pair.gx(["sync", "--continue", "--no-fetch"])
+            outcomes.append(check(pair, model, out, refused_ok=True, resumed=True))
     return outcomes
 
 
@@ -551,8 +647,8 @@ class Reworked:
         self.note(f"commits {subject} on {branch}")
 
     def shorten(self, branch: str) -> None:
-        """Take the top commit off branch and, mostly, push that."""
-        push = self.rng.random() < 0.8
+        """Take the top commit off branch and maybe push that."""
+        push = self.rng.random() < 0.6
 
         def do(r: Repo) -> None:
             r.git("checkout", "-q", branch)
@@ -563,12 +659,21 @@ class Reworked:
         self.note(f"takes the top commit off {branch}{' and pushes it' if push else ''}")
 
     def gx(self, *args: str) -> bool:
-        """Run a gx command other than sync; a rebase it stops in is aborted. Returns whether it worked."""
-        out = self.pair.gx(list(args), "y\n")
+        """Run a gx command other than sync; a rebase it stops in is aborted. Returns whether it worked.
+
+        A retarget whose push was rejected did: the branch is rebased and stacked.
+        """
+        code, text, _, _ = self.pair.gx(list(args), "y\n")["go"]
         if rebasing(self.pair.go):
             self.pair.each(lambda r: r.git("rebase", "--abort"))
             return False
-        return out["go"][0] == 0
+        return code == 0 or "Rebased but failed to push" in text
+
+    def check_wants(self, branch: str, may_go: set[str] = frozenset()) -> None:  # type: ignore[assignment]
+        have = set(self.pair.go.git("log", "--format=%s", f"refs/heads/{branch}").splitlines())
+        lost = self.wants[branch] - have
+        assert lost <= may_go, self.pair.context(f"{branch} lost {sorted(lost - may_go)}")
+        self.wants[branch] -= lost
 
     # Each step returns False when it can't be done in this stack.
 
@@ -595,11 +700,14 @@ class Reworked:
         olds = {r.work: r.git("rev-parse", f"refs/heads/{source}") for r in self.pair.repos.values()}
         attach = True
         if how == "rename":
+            push = self.rng.random() < 0.6
+
             def rename(r: Repo) -> None:
                 r.git("checkout", "-q", "--detach")
                 r.git("branch", "-m", source, new)
                 r.git("branch", source, f"{new}~1")
-                r.git("push", "-q", "--force", "origin", source)
+                if push:
+                    r.git("push", "-q", "--force", "origin", source)
             self.pair.each(rename)
         elif how == "stack":
             self.shorten(source)
@@ -632,8 +740,25 @@ class Reworked:
         if how not in ("recreate", "rebuild"):
             # Nothing in stack.json can say the commit is still the source's.
             assert top not in self.parents_commits().get(new, set()), self.pair.context(f"{top} counts as {source}'s")
-        # With the old entry of a rebuilt branch, gx retarget goes by its parent_head.
-        self.wants[new] &= set(self.pair.go.git("log", "--format=%s", f"refs/heads/{new}").splitlines())
+        self.check_wants(new)
+        return True
+
+    def move(self) -> bool:
+        """Move the top commit of a branch to a child that has it already."""
+        moves = [(b, c) for b in self.parents if self.top(b) for c in self.children(b)
+                 if git_ok(self.pair.go, "merge-base", "--is-ancestor", f"refs/heads/{b}", f"refs/heads/{c}")]
+        if not moves:
+            return False
+        source, child = self.rng.choice(moves)
+        top = self.top(source)
+        assert top
+        self.note(f"moves {top} from {source} to {child}")
+        self.wants[child].add(top)
+        self.wants[source].discard(top)
+        self.shorten(source)
+        if self.rng.random() < 0.3:
+            self.gx("retarget", child, source)
+            self.check_wants(child)
         return True
 
     def nuke(self) -> bool:
@@ -661,13 +786,10 @@ class Reworked:
             below |= more
         target = self.rng.choice([b for b in self.ordered() if b not in below])
         self.note(f"retargets {branch} onto {target}")
-        may_go = self.parents_commits().get(branch, set())
+        may_go = self.parents_commits().get(branch, set()) if target != self.parents[branch] else set()
         if self.gx("retarget", branch, target):
             self.parents[branch] = target
-            have = set(self.pair.go.git("log", "--format=%s", f"refs/heads/{branch}").splitlines())
-            lost = self.wants[branch] - have
-            assert lost <= may_go, self.pair.context(f"gx retarget lost {sorted(lost - may_go)}")
-            self.wants[branch] -= lost
+            self.check_wants(branch, may_go)
         return True
 
     def stack(self) -> bool:
@@ -691,7 +813,8 @@ class Reworked:
         return True
 
     def step(self) -> None:
-        steps = [self.split, self.split, self.split, self.nuke, self.retarget, self.stack, self.drop]
+        steps = [self.split, self.split, self.split, self.move, self.move, self.nuke, self.retarget, self.stack,
+                 self.drop]
         while not self.rng.choice(steps)():
             pass
 
@@ -731,11 +854,12 @@ class Reworked:
             self.pair.each(lambda r: r.git("checkout", "-q", start))
             self.note(f"switches to {start}")
             args = ["sync", "--no-fetch"]
-        may_go = self.parents_commits()
+        r = self.pair.go
+        above = above_parent(r, self.parents)
         _, text, before, after = self.pair.gx(args, "y\n")["go"]
         ctx = self.pair.context(text)
         assert "did not end up where expected" not in text, ctx
-        r = self.pair.go
+        check_kept(r, above, self.parents, ctx)
         remote_before, remote_after = refs(before, "origin_refs"), refs(after, "origin_refs")
         for branch, wants in self.wants.items():
             ref = f"refs/heads/{branch}"
@@ -744,10 +868,7 @@ class Reworked:
                 places.append(("origin ", r.origin))
             for where, cwd in places:
                 have = set(r.git("log", "--format=%s", ref, cwd=cwd).splitlines())
-                lost = wants - have - may_go.get(branch, set())
-                assert not lost, f"{where}{branch} lost {sorted(lost)}\n{ctx}"
-            # What went as the parent's is the user's loss to notice only once.
-            wants &= set(r.git("log", "--format=%s", ref).splitlines())
+                assert wants <= have, f"{where}{branch} lost {sorted(wants - have)}\n{ctx}"
 
 
 def run_rework_episode(tmp_path, seed: int) -> None:
