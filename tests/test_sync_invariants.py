@@ -1,16 +1,22 @@
 """Randomized tests of gx sync and gx sync --continue.
 
 Each seed builds a small stack (2-4 branches, linear or with siblings, some
-pushed, some with a commit already on main), moves main so that up to two
-branches conflict, runs gx sync, and then plays a user between the stops:
-resolving the conflict, committing more on the stopped branch or another one,
-amending or resetting a branch, aborting the rebase, switching or deleting a
-branch, then running gx sync --continue until the sync is done or refused.
+pushed, some with a commit already on main, some editing a file their parent's
+top commit adds or recorded on their parent's commit before its top one,
+sometimes one branched off after main moved), moves main so
+that up to two branches conflict, runs gx sync, and then plays a user between
+the stops: resolving the conflict, committing more on the stopped branch or
+another one, amending or resetting a branch, aborting the rebase, switching or
+deleting a branch, then running gx sync --continue, or gx sync again, until the
+sync is done or refused.
 
 After every step it checks that
 
 - no commit the user made is lost from the local branches;
-- no commit the user amended or dropped comes back on a branch gx changed;
+- no commit the user amended or dropped comes back on a branch gx changed, or
+  on any branch, local or remote, once the sync is done;
+- a gx sync that git refuses to start a rebase for changes nothing, and keeps
+  the state of the sync that stopped before it;
 - nothing at or after the branch the sync stopped in is pushed;
 - every remote branch gx pushed equals the local branch and contains its
   parent as pushed;
@@ -27,6 +33,7 @@ A seed that ever fails goes into REGRESSION_SEEDS, so it keeps running.
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import subprocess
@@ -45,7 +52,11 @@ SEED_COUNT = int(os.environ.get("GX_SYNC_SEEDS", "25"))
 # commit was force-pushed again. In 36, 114 and 155 the user resolved the
 # stopped branch, reset its pushed parent and ran gx sync again, which took the
 # parent's dropped commit for one of the branch's own.
-REGRESSION_SEEDS: list[int] = [33, 36, 47, 73, 114, 155]
+FIRST_REGRESSION_SEEDS = (33, 36, 47, 73, 114, 155)
+# In 194 and 383 the sync stopped in A, the user finished A's rebase and
+# dropped its top commit, and the next gx sync (in 383 after another stop)
+# forgot where B's own commits start: it pushed the dropped commit with B.
+REGRESSION_SEEDS: list[int] = [*FIRST_REGRESSION_SEEDS, 194, 383]
 MAX_CONTINUES = 6
 
 ACTIONS = (
@@ -127,7 +138,12 @@ def refs(snap: dict, key: str) -> dict[str, str]:
 # Building the stack
 # ---------------------------------------------------------------------------
 
-def plan_stack(rng: random.Random) -> dict:
+def plan_stack(rng: random.Random, more: random.Random | None) -> dict:
+    """The stack to build.
+
+    Choices added after the first regression seeds were found come from more,
+    so rng picks what it always did; without more they are left out.
+    """
     names = ["A", "B", "C", "D"][: rng.randint(2, 4)]
     parents = {}
     for i, name in enumerate(names):
@@ -138,7 +154,7 @@ def plan_stack(rng: random.Random) -> dict:
         else:
             parents[name] = rng.choice(["main"] + names[:i])
     n_conflicts = rng.choice([0, 1, 1, 2, 2])
-    return {
+    plan = {
         "names": names,
         "parents": parents,
         "commits": {n: rng.randint(1, 2) for n in names},
@@ -147,20 +163,70 @@ def plan_stack(rng: random.Random) -> dict:
         "pushed": {n: rng.random() < 0.7 for n in names},
         "start": rng.choice(names + ["main"]),
     }
+    # The last branch may be made after main moved. Stacked on main, it then
+    # already sits on the root; on another branch, on a parent the sync still
+    # has to rebase.
+    plan["late"] = ""
+    plan["edits_parent"] = set()
+    plan["stale"] = set()
+    if more is None:
+        return plan
+    if more.random() < 0.4:
+        plan["late"] = names[-1]
+        if more.random() < 0.5:
+            parents[names[-1]] = "main"
+        if parents[names[-1]] == "main":
+            # Made from main after it moved, it can't hold a commit main has.
+            plan["upstream"][names[-1]] = False
+    # A child may edit the file its parent's top commit adds (unless that is
+    # the parent's conflict file), so dropping that commit makes it conflict.
+    plan["edits_parent"] = {
+        n for n in names[1:]
+        if parents[n] != "main" and more.random() < 0.5
+        and not (plan["commits"][parents[n]] == 1 and parents[n] in plan["conflicts"])
+    }
+    # A child whose parent_head in stack.json is the parent's commit before
+    # its top one, as if the parent got that commit after the child was
+    # stacked and the child was rebased onto it by hand.
+    plan["stale"] = {
+        n for n in names[1:]
+        if parents[n] != "main" and n != plan["late"] and plan["commits"][parents[n]] == 2 and more.random() < 0.5
+    }
+    return plan
+
+
+def commit_file(name: str, j: int, plan: dict) -> str:
+    return f"cf_{name}.txt" if j == 0 and name in plan["conflicts"] else f"{name}_{j}.txt"
+
+
+def build_branch(r: Repo, name: str, plan: dict) -> None:
+    parent = plan["parents"][name]
+    r.branch(name, parent)
+    if plan["upstream"][name]:
+        r.commit(f"{name} up", f"up_{name}.txt", "same\n")
+    for j in range(plan["commits"][name]):
+        if j == plan["commits"][name] - 1 and name in plan["edits_parent"]:
+            # Edit the file the parent's top commit adds: should the user drop
+            # that commit, a rebase of this one conflicts, and a sync that
+            # brought it back would show it.
+            top = commit_file(parent, plan["commits"][parent] - 1, plan)
+            r.write(top, f"{r.git('show', f'HEAD:{top}')}\nedited by {name}\n")
+            r.git("add", "--", top)
+        r.commit(f"{name}{j}", commit_file(name, j, plan), f"{name} {j}\n")
 
 
 def build(r: Repo, plan: dict) -> None:
     for name in plan["names"]:
-        r.branch(name, plan["parents"][name])
-        if plan["upstream"][name]:
-            r.commit(f"{name} up", f"up_{name}.txt", "same\n")
-        for j in range(plan["commits"][name]):
-            if j == 0 and name in plan["conflicts"]:
-                r.commit(f"{name}{j}", f"cf_{name}.txt", f"from {name}\n")
-            else:
-                r.commit(f"{name}{j}", f"{name}_{j}.txt", f"{name} {j}\n")
+        if name != plan["late"]:
+            build_branch(r, name, plan)
     r.stack(plan["parents"])
-    pushed = [n for n in plan["names"] if plan["pushed"][n]]
+    if plan["stale"]:
+        path = r.work / ".git" / "gx" / "stack.json"
+        data = json.loads(path.read_text())
+        for name in plan["stale"]:
+            data["branches"][name]["parent_head"] = r.git("rev-parse", f"refs/heads/{plan['parents'][name]}~1")
+        path.write_text(json.dumps(data))
+    pushed = [n for n in plan["names"] if plan["pushed"][n] and n != plan["late"]]
     if pushed:
         r.push(*pushed)
     r.git("checkout", "-q", "main")
@@ -171,6 +237,12 @@ def build(r: Repo, plan: dict) -> None:
             r.commit(f"main cf {name}", f"cf_{name}.txt", "from main\n")
     r.commit("main moved", "main_moved.txt", "moved\n")
     r.push("main")
+    if plan["late"]:
+        # Branched off its parent after main moved: until the parent is
+        # rebased, it already sits on it.
+        build_branch(r, plan["late"], plan)
+        if plan["pushed"][plan["late"]]:
+            r.push(plan["late"])
     r.git("checkout", "-q", plan["start"])
 
 
@@ -344,6 +416,11 @@ def check(pair: Pair, model: Model, out: dict, refused_ok: bool) -> str:
         assert not after["in_progress"], ctx
         for branch in model.chain[1:]:
             ref = f"refs/heads/{branch}"
+            for where in (r.work, r.origin):
+                subjects = set(r.git("log", "--format=%s", ref, cwd=where).splitlines())
+                assert not subjects & model.dropped, (
+                    f"{'origin ' if where == r.origin else ''}{branch} has dropped "
+                    f"{sorted(subjects & model.dropped)}\n{ctx}")
             assert remote_after.get(ref) == local_after.get(ref), f"{branch} not pushed after a sync\n{ctx}"
             parent = f"refs/heads/{model.parents[branch]}"
             assert git_ok(r, "merge-base", "--is-ancestor", local_after[parent], local_after[ref]), (
@@ -351,9 +428,36 @@ def check(pair: Pair, model: Model, out: dict, refused_ok: bool) -> str:
     return outcome
 
 
+def set_hook(r: Repo, on: bool) -> None:
+    hook = r.work / ".git" / "hooks" / "pre-rebase"
+    if on:
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+    else:
+        hook.unlink()
+
+
+def sync_again(pair: Pair, model: Model, more: random.Random | None, sync: list[str]) -> str:
+    """Run gx sync after a stop; sometimes git first refuses every rebase, which must change nothing."""
+    if more is not None and more.random() < 0.3:
+        pair.each(lambda r: set_hook(r, True))
+        pair.log.append("user: runs gx sync, git refuses to rebase")
+        out = pair.gx(sync)
+        pair.each(lambda r: set_hook(r, False))
+        outcome = check(pair, model, out, refused_ok=True)
+        assert outcome in ("refused", "done"), pair.context(out["go"][1])
+        if outcome == "done":
+            return outcome
+        pair.log.append("user: runs gx sync again")
+    return check(pair, model, pair.gx(sync), refused_ok=True)
+
+
 def run_episode(tmp_path, seed: int) -> list[str]:
     rng = random.Random(seed)
-    plan = plan_stack(rng)
+    # The first regression seeds replay exactly what found their bug.
+    more = None if seed in FIRST_REGRESSION_SEEDS else random.Random(f"more {seed}")
+    plan = plan_stack(rng, more)
     pair = Pair(tmp_path, seed)
     pair.each(lambda r: build(r, plan))
     pair.log.append(f"plan: {plan}")
@@ -375,8 +479,19 @@ def run_episode(tmp_path, seed: int) -> list[str]:
             pair.log.append("user: runs gx sync again")
             outcomes.append(check(pair, model, pair.gx(sync), refused_ok=True))
             continue
+        roll = more.random() if more is not None else 1.0
+        if roll < 0.25:
+            # Give up on the stopped branch and plan the sync afresh.
+            pair.each(lambda r: git_ok(r, "rebase", "--abort") if rebasing(r) else None)
+            pair.log.append("user: aborts, runs gx sync again")
+            outcomes.append(sync_again(pair, model, more, sync))
+            continue
         act(pair, model, rng)
-        outcomes.append(check(pair, model, pair.gx(["sync", "--continue", "--no-fetch"]), refused_ok=True))
+        if roll < 0.55:
+            pair.log.append("user: runs gx sync again")
+            outcomes.append(sync_again(pair, model, more, sync))
+        else:
+            outcomes.append(check(pair, model, pair.gx(["sync", "--continue", "--no-fetch"]), refused_ok=True))
     return outcomes
 
 
