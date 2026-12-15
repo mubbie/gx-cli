@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os/exec"
+	"strings"
 
 	"github.com/mubbie/gx-cli/internal/git"
 	"github.com/mubbie/gx-cli/internal/stack"
@@ -208,12 +209,34 @@ func planRetarget(branch, target, oldParent, parentHead string) (retargetPlan, b
 // retargetBase picks what to rebase onto: origin/<target> when the local
 // branch has nothing the remote lacks (so a stale local trunk is not used),
 // otherwise the local branch, so unpushed commits of a stacked parent are kept.
+// The local branch is also used when the user took commits off it and hasn't
+// pushed that yet: onto origin/<target>, a commit moved from target to the
+// branch would count as target's, and the next sync or retarget would drop it.
 // It returns the name to show and the full ref to use.
 func retargetBase(target string) (name, ref string) {
 	local := "refs/heads/" + target
 	remote := "refs/remotes/origin/" + target
-	if git.RemoteBranchExists(target) && git.IsAncestor(local, remote) {
+	if git.RemoteBranchExists(target) && git.IsAncestor(local, remote) && !shortened(target, local, remote) {
 		return "origin/" + target, remote
 	}
 	return target, local
+}
+
+// shortened reports whether target, now behind remote, once held a commit
+// that it lacks and remote has: the user reset it. A branch that is only out
+// of date never had those.
+func shortened(target, local, remote string) bool {
+	ahead := map[string]bool{}
+	for _, sha := range strings.Fields(git.RunUnchecked("rev-list", local+".."+remote)) {
+		ahead[sha] = true
+	}
+	if len(ahead) == 0 {
+		return false
+	}
+	for _, e := range git.Reflog(target) {
+		if ahead[e.SHA] {
+			return true
+		}
+	}
+	return false
 }

@@ -1467,6 +1467,53 @@ def test_nuking_an_unmerged_parent_keeps_its_commits_in_the_child(tmp_path):
         assert res.repo.subjects("B", "main") == ["b1", "a1"]
 
 
+def test_retarget_onto_a_parent_shortened_but_not_pushed(tmp_path):
+    # a2 was moved from A to X. X was rebased onto origin/A, which still had
+    # a2, so gx took it for A's: the next retarget or sync dropped it.
+    def split(r: Repo) -> None:
+        r.branch("A", "main", "a1", "a2")
+        r.stack({"A": "main"})
+        r.push("A")
+        r.branch("X", "A", "x1")
+        r.git("checkout", "-q", "A")
+        r.git("reset", "-q", "--hard", "HEAD~1")
+
+    go, py = both(tmp_path, split, ["retarget", "X", "A"], "y\n")
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert res.snap["stack"]["X"]["parent_head"] == res.repo.git("rev-parse", "A"), res.out
+
+    def move_main(r: Repo) -> None:
+        r.git("checkout", "-q", "main")
+        r.commit("m2")
+        r.push("main")
+    go, py = again(go, py, ["sync", "--no-fetch", "main", "A", "X"], before=move_main)
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert r.subjects("X", "main") == ["x1", "a2", "a1"], res.out
+        assert r.git("rev-parse", "X") == r.git("rev-parse", "X", cwd=r.origin)
+    go, py = again(go, py, ["retarget", "X", "main"], "y\n")
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert res.repo.subjects("X", "main") == ["x1", "a2"], res.out
+
+
+def test_retarget_onto_a_stale_parent_uses_the_remote(tmp_path):
+    # A parent that is only behind never had the newer commits.
+    def behind(r: Repo) -> None:
+        r.branch("X", "main", "x1")
+        other = r.base / "other"
+        r.git("clone", "-q", str(r.origin), str(other), cwd=r.base)
+        r.git("commit", "-q", "--allow-empty", "-m", "upstream", cwd=other)
+        r.git("push", "-q", "origin", "main", cwd=other)
+
+    go, py = both(tmp_path, behind, ["retarget", "X", "main"], "y\n")
+    for res in (go, py):
+        assert res.code == 0 and "origin/main" in res.out, res.out
+        assert res.repo.subjects("X", "main") == ["x1", "upstream"], res.out
+
+
 def test_retarget_with_nothing_to_do(tmp_path):
     def setup(r: Repo) -> None:
         r.branch("A", "main", "a1")

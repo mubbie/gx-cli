@@ -31,6 +31,7 @@ from gx.utils.git import (
     integrated_remote_tips,
     is_ancestor,
     is_clean_working_tree,
+    read_reflog,
     rebase_args,
     rebase_in_progress,
     run_git,
@@ -221,9 +222,21 @@ def _retarget_base(target: str) -> tuple[str, str]:
 
     origin/<target> when the local branch has nothing the remote lacks (so a
     stale local trunk is not used), otherwise the local branch, so unpushed
-    commits of a stacked parent are kept.
+    commits of a stacked parent are kept. The local branch is also used when
+    the user took commits off it and hasn't pushed that yet: onto
+    origin/<target>, a commit moved from target to the branch would count as
+    target's, and the next sync or retarget would drop it.
     """
     local, remote = f"refs/heads/{target}", f"refs/remotes/origin/{target}"
-    if branch_exists(target, remote=True) and is_ancestor(local, remote):
+    if branch_exists(target, remote=True) and is_ancestor(local, remote) and not _shortened(target, local, remote):
         return f"origin/{target}", remote
     return target, local
+
+
+def _shortened(target: str, local: str, remote: str) -> bool:
+    """True if target, now behind remote, once held a commit that it lacks and remote has: the user reset it.
+
+    A branch that is only out of date never had those.
+    """
+    ahead = set(run_git(["rev-list", f"{local}..{remote}"], check=False).split())
+    return bool(ahead) and any(e.sha in ahead for e in read_reflog(target))

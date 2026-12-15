@@ -629,7 +629,10 @@ class Reworked:
             for b in self.children(new):
                 self.parents[b] = source
             return True
-        # gx retarget goes by parent_head too.
+        if how not in ("recreate", "rebuild"):
+            # Nothing in stack.json can say the commit is still the source's.
+            assert top not in self.parents_commits().get(new, set()), self.pair.context(f"{top} counts as {source}'s")
+        # With the old entry of a rebuilt branch, gx retarget goes by its parent_head.
         self.wants[new] &= set(self.pair.go.git("log", "--format=%s", f"refs/heads/{new}").splitlines())
         return True
 
@@ -658,8 +661,13 @@ class Reworked:
             below |= more
         target = self.rng.choice([b for b in self.ordered() if b not in below])
         self.note(f"retargets {branch} onto {target}")
+        may_go = self.parents_commits().get(branch, set())
         if self.gx("retarget", branch, target):
             self.parents[branch] = target
+            have = set(self.pair.go.git("log", "--format=%s", f"refs/heads/{branch}").splitlines())
+            lost = self.wants[branch] - have
+            assert lost <= may_go, self.pair.context(f"gx retarget lost {sorted(lost - may_go)}")
+            self.wants[branch] -= lost
         return True
 
     def stack(self) -> bool:
