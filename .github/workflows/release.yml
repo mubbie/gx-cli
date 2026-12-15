@@ -4,13 +4,48 @@ on:
   push:
     tags: ["v*"]
 
+# Each job asks for what it needs: only go-release writes (the GitHub
+# release), and verify, which runs the test suites, can only read.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  # Nothing is published unless the tagged commit builds, passes both test
+  # suites and carries the same version in VERSION and pyproject.toml.
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      # The same Go that go-release builds the shipped binaries with.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Versions match the tag
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          file="$(tr -d '[:space:]' < VERSION)"
+          py="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          echo "tag=$tag VERSION=$file pyproject=$py"
+          test "$tag" = "$file" && test "$file" = "$py"
+      - run: go vet ./... && go test ./... -count=1
+      - run: go build -o "$RUNNER_TEMP/gx-go" .
+      - run: pip install -e ".[dev]"
+      - run: python -m pytest tests/ -q
+        env:
+          GX_GO_BIN: ${{ runner.temp }}/gx-go
+
   # Go: GoReleaser builds binaries + updates Homebrew
   go-release:
+    needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
         with:
@@ -34,10 +69,11 @@ jobs:
 
   # Python: publish to PyPI
   pypi-release:
+    needs: verify
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
-      contents: write
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v5

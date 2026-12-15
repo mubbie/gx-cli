@@ -54,6 +54,7 @@ func runNuke(cmd *cobra.Command, args []string) error {
 
 	current, _ := git.CurrentBranch()
 	head := git.HeadBranch()
+	trunk := stack.ConfiguredTrunk()
 
 	for _, b := range branches {
 		if b == current {
@@ -64,6 +65,10 @@ func runNuke(cmd *cobra.Command, args []string) error {
 			ui.PrintError(fmt.Sprintf("Cannot nuke '%s': it's the HEAD branch. Blocked for safety.", b))
 			return nil
 		}
+		if b == trunk {
+			ui.PrintError(fmt.Sprintf("Cannot nuke '%s': it's the stack's trunk (gx init --trunk). Blocked for safety.", b))
+			return nil
+		}
 	}
 
 	mergedSet := git.MergedBranches(head)
@@ -71,7 +76,7 @@ func runNuke(cmd *cobra.Command, args []string) error {
 	if dryRun {
 		var actions []string
 		for _, b := range branches {
-			local := git.BranchExists(b)
+			local := git.LocalBranchExists(b)
 			remote := git.RemoteBranchExists(b)
 			actions = append(actions, fmt.Sprintf("  %s  Local: %v  Remote: %v  Merged: %v", ui.BranchStyle.Render(b), local, remote, mergedSet[b]))
 		}
@@ -89,7 +94,11 @@ func runNuke(cmd *cobra.Command, args []string) error {
 		}
 		children := stack.Children(b)
 		if len(children) > 0 {
-			ui.PrintWarning(fmt.Sprintf("%s has %d dependent branch(es): %s. They will become orphaned.", b, len(children), strings.Join(children, ", ")))
+			newParent := stack.Parent(b)
+			if newParent == "" {
+				newParent = head
+			}
+			ui.PrintWarning(fmt.Sprintf("%s has %d dependent branch(es): %s. They will be re-parented onto %s.", b, len(children), strings.Join(children, ", "), newParent))
 		}
 	}
 
@@ -100,28 +109,38 @@ func runNuke(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	if cfg, err := stack.Load(); err == nil {
+		branches = cfg.ParentsFirst(branches)
+	}
 	for _, b := range branches {
 		flag := "-d"
 		if !mergedSet[b] {
 			flag = "-D"
 		}
-		if git.BranchExists(b) {
-			if _, err := git.Run("branch", flag, b); err != nil {
+		if git.LocalBranchExists(b) {
+			if _, err := git.Run("branch", flag, "--", b); err != nil {
+				// Keep the remote copy and the stack entry: the branch still exists.
 				ui.PrintError(fmt.Sprintf("Failed to delete local branch %s: %s", b, err))
-			} else {
-				ui.PrintSuccess(fmt.Sprintf("Deleted local branch %s", b))
+				continue
 			}
+			ui.PrintSuccess(fmt.Sprintf("Deleted local branch %s", b))
 		}
 		if !localOnly && git.RemoteBranchExists(b) {
-			git.Run("branch", "-dr", "origin/"+b)
-			ui.PrintSuccess(fmt.Sprintf("Deleted remote tracking ref origin/%s", b))
-			if _, err := git.Run("push", "origin", "--delete", b); err != nil {
-				ui.PrintError(fmt.Sprintf("Failed to delete remote branch %s: %s", b, err))
-			} else {
+			// A successful push --delete also removes the tracking ref. Only drop
+			// the tracking ref by hand when the remote branch is already gone, so
+			// a failed push (offline, no permission) leaves it in place.
+			if _, err := git.Run("push", "origin", "--delete", "refs/heads/"+b); err == nil {
 				ui.PrintSuccess(fmt.Sprintf("Deleted remote branch origin/%s", b))
+			} else if strings.Contains(err.Error(), "remote ref does not exist") {
+				git.Run("branch", "-dr", "--", "origin/"+b)
+				ui.PrintSuccess(fmt.Sprintf("Deleted stale remote tracking ref origin/%s", b))
+			} else {
+				ui.PrintError(fmt.Sprintf("Failed to delete remote branch %s: %s", b, err))
 			}
 		}
-		stack.RemoveBranch(b)
+		if err := stack.RemoveBranch(b); err != nil {
+			ui.PrintWarning(fmt.Sprintf("Failed to update stack config: %s", err))
+		}
 	}
 	return nil
 }
@@ -156,7 +175,7 @@ func nukeOrphans(cmd *cobra.Command) error {
 	}
 
 	for _, o := range tree.Orphans {
-		if _, err := git.Run("branch", "-D", o.Name); err != nil {
+		if _, err := git.Run("branch", "-D", "--", o.Name); err != nil {
 			ui.PrintError(fmt.Sprintf("Failed to delete %s: %s", o.Name, err))
 		} else {
 			ui.PrintSuccess(fmt.Sprintf("Deleted %s", o.Name))
@@ -165,4 +184,3 @@ func nukeOrphans(cmd *cobra.Command) error {
 	}
 	return nil
 }
-

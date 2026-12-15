@@ -6,7 +6,6 @@ import json
 import os
 import subprocess
 
-import pytest
 from typer.testing import CliRunner
 
 from gx.main import app
@@ -79,3 +78,28 @@ def test_init_not_git_repo(tmp_path):
     os.chdir(tmp_path)
     result = runner.invoke(app, ["init"])
     assert result.exit_code != 0
+
+
+def test_init_uses_init_default_branch(git_repo):
+    # Python's gx init only knew main, master and develop.
+    run_git(["branch", "-m", "main", "release"], cwd=git_repo)
+    run_git(["config", "init.defaultBranch", "release"], cwd=git_repo)
+    os.chdir(git_repo)
+    result = runner.invoke(app, ["init"])
+    assert result.exit_code == 0, result.output
+    config = json.loads((git_repo / ".git" / "gx" / "stack.json").read_text())
+    assert config["metadata"]["main_branch"] == "release"
+
+
+def test_init_reads_origin_head_without_the_network(git_repo, tmp_path):
+    # It asked the remote with `git remote show origin` (no timeout) and fell
+    # back to main when the remote was unreachable.
+    run_git(["branch", "release"], cwd=git_repo)
+    run_git(["update-ref", "refs/remotes/origin/release", "release"], cwd=git_repo)
+    run_git(["remote", "add", "origin", str(tmp_path / "gone.git")], cwd=git_repo)
+    run_git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release"], cwd=git_repo)
+    os.chdir(git_repo)
+    result = runner.invoke(app, ["init"])
+    assert result.exit_code == 0, result.output
+    config = json.loads((git_repo / ".git" / "gx" / "stack.json").read_text())
+    assert config["metadata"]["main_branch"] == "release"

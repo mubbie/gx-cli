@@ -8,9 +8,18 @@ import subprocess
 from dataclasses import dataclass
 
 import typer
+from rich.markup import escape
 
 from gx.utils.display import console, print_error, print_info
-from gx.utils.git import GitError, ensure_git_repo, get_current_branch, run_git, time_ago
+from gx.utils.git import (
+    GitError,
+    branch_ref,
+    ensure_git_repo,
+    get_current_branch,
+    local_branch_exists,
+    run_git,
+    time_ago,
+)
 from gx.utils.stack import get_descendants, get_stack_chain, load_stack_config
 
 
@@ -26,7 +35,7 @@ class ViewRow:
 
 def _get_ahead_behind(branch: str, parent: str) -> tuple[int, int]:
     try:
-        ab = run_git(["rev-list", "--left-right", "--count", f"{branch}...{parent}"])
+        ab = run_git(["rev-list", "--left-right", "--count", f"refs/heads/{branch}...{branch_ref(parent)}"])
         ahead, behind = ab.split()
         return int(ahead), int(behind)
     except (GitError, ValueError):
@@ -35,7 +44,7 @@ def _get_ahead_behind(branch: str, parent: str) -> tuple[int, int]:
 
 def _get_last_commit_age(branch: str) -> str:
     try:
-        date_str = run_git(["log", "-1", "--format=%aI", branch])
+        date_str = run_git(["log", "-1", "--format=%aI", f"refs/heads/{branch}"])
         return time_ago(date_str)
     except GitError:
         return ""
@@ -91,7 +100,7 @@ def view() -> None:
 
     config = load_stack_config()
     branches = config.get("branches", {})
-    trunk = config.get("metadata", {}).get("main_branch", "main")
+    trunk = config["metadata"]["main_branch"]
 
     # On trunk: show summary of stacks
     if current == trunk:
@@ -142,7 +151,7 @@ def view() -> None:
 
 def _show_trunk_summary(trunk: str, branches: dict) -> None:
     console.print()
-    console.print(f"You're on [bold]{trunk}[/bold] (trunk).")
+    console.print(f"You're on [bold]{escape(trunk)}[/bold] (trunk).")
     console.print()
 
     # Find direct children of trunk
@@ -153,7 +162,7 @@ def _show_trunk_summary(trunk: str, branches: dict) -> None:
         console.print("  No stacked branches yet. Use `gx stack` to start.")
         return
 
-    console.print("Stacks branching from " + trunk + ":")
+    console.print("Stacks branching from " + trunk + ":", markup=False)
     for child in direct_children:
         # Count descendants
         chain = [child]
@@ -170,9 +179,9 @@ def _show_trunk_summary(trunk: str, branches: dict) -> None:
             current = kids[0]
 
         if len(chain) == 1:
-            console.print(f"  <- {child}")
+            console.print(f"  <- {child}", markup=False)
         else:
-            console.print(f"  <- {' -> '.join(chain)}   ({len(chain)} branches)")
+            console.print(f"  <- {' -> '.join(chain)}   ({len(chain)} branches)", markup=False)
 
     console.print()
     console.print("Use `gx graph` to see the full tree.")
@@ -181,15 +190,17 @@ def _show_trunk_summary(trunk: str, branches: dict) -> None:
 def _show_untracked(current: str, trunk: str) -> None:
     console.print()
     print_info(f"Current branch ({current}) is not part of a stack.")
-    ahead, behind = _get_ahead_behind(current, trunk)
-    console.print(f"  vs {trunk}: {ahead} ahead, {behind} behind")
+    # The detected trunk falls back to "main", which may not exist.
+    if local_branch_exists(trunk):
+        ahead, behind = _get_ahead_behind(current, trunk)
+        console.print(f"  vs {trunk}: {ahead} ahead, {behind} behind", markup=False)
     console.print()
     console.print("  Tip: Use `gx stack` to start stacking, or `gx graph` to see all branches.")
 
 
 def _render_view(trunk: str, rows: list[ViewRow], has_gh: bool) -> None:
     console.print()
-    console.print(f"[bold]{trunk}[/bold]")
+    console.print(f"[bold]{escape(trunk)}[/bold]")
 
     for row in rows:
         parts: list[str] = [f"  <- {row.branch:<30}"]

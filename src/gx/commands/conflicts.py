@@ -5,14 +5,17 @@ from __future__ import annotations
 import re
 
 import typer
+from rich.markup import escape
 
 from gx.utils.display import console, print_error, print_info, print_success
 from gx.utils.git import (
     GitError,
+    branch_ref,
     ensure_git_repo,
     get_current_branch,
     get_head_branch,
     get_merge_base,
+    ref_exists,
     run_git,
 )
 
@@ -212,18 +215,17 @@ def conflicts(
         raise typer.Exit(0)
 
     # Verify target exists
-    try:
-        run_git(["rev-parse", "--verify", target_branch])
-    except GitError:
+    if not ref_exists(target_branch):
         print_error(f"Branch '{target_branch}' does not exist.")
         raise typer.Exit(1)
 
+    ref = branch_ref(target_branch)
     console.print()
-    console.print(f"Checking [bold]{current}[/bold] against [bold]{target_branch}[/bold]...")
+    console.print(f"Checking [bold]{escape(current)}[/bold] against [bold]{escape(target_branch)}[/bold]...")
     console.print()
 
     try:
-        found_conflicts, clean_files = _find_conflicts_merge_tree(target_branch)
+        found_conflicts, clean_files = _find_conflicts_merge_tree(ref)
     except GitError as e:
         print_error(str(e))
         raise typer.Exit(1)
@@ -233,20 +235,20 @@ def conflicts(
 
         # Show what would be modified
         try:
-            merge_base = get_merge_base("HEAD", target_branch)
-            stat = run_git(["diff", "--stat", f"{merge_base}..{target_branch}"], check=False)
+            merge_base = get_merge_base("HEAD", ref)
+            stat = run_git(["diff", "--stat", f"{merge_base}..{ref}"], check=False)
             if stat:
                 lines = stat.splitlines()
                 if lines:
                     summary = lines[-1].strip()
-                    console.print(f"  {summary}")
+                    console.print(f"  {summary}", markup=False)
         except GitError:
             pass
         return
 
     # Enrich conflicts with author info
     for conflict in found_conflicts:
-        conflict["authors"] = _get_conflict_authors(conflict["file"], target_branch)
+        conflict["authors"] = _get_conflict_authors(conflict["file"], ref)
 
     console.print(f"[red]\u2717 {len(found_conflicts)} conflict{'s' if len(found_conflicts) != 1 else ''} found[/red]")
     console.print()
@@ -254,7 +256,7 @@ def conflicts(
     for conflict in found_conflicts:
         line_info = f"     {conflict['lines']}" if conflict["lines"] else ""
         author_info = f"     {conflict['authors']}" if conflict["authors"] else ""
-        console.print(f"  {conflict['file']}{line_info}{author_info}")
+        console.print(f"  {conflict['file']}{line_info}{author_info}", markup=False)
 
     if clean_files > 0:
         console.print()

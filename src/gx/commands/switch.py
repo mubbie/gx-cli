@@ -17,8 +17,8 @@ from gx.utils.git import (
 
 def _get_branches_with_info() -> list[dict]:
     """Get all local branches with metadata."""
-    fmt = "%(refname:short)\t%(authordate:iso8601)\t%(authorname)\t%(objectname:short)"
-    output = run_git(["branch", f"--format={fmt}", "--sort=-committerdate"])
+    fmt = "%(refname)\t%(authordate:iso8601)\t%(authorname)\t%(objectname:short)"
+    output = run_git(["for-each-ref", f"--format={fmt}", "--sort=-committerdate", "refs/heads/"])
     if not output:
         return []
 
@@ -32,12 +32,13 @@ def _get_branches_with_info() -> list[dict]:
         parts = line.split("\t", 3)
         if len(parts) < 4:
             continue
+        name = parts[0][len("refs/heads/"):]
         branches.append({
-            "name": parts[0],
+            "name": name,
             "date": parts[1],
             "author": parts[2],
             "hash": parts[3],
-            "current": parts[0] == current,
+            "current": name == current,
         })
     return branches
 
@@ -54,7 +55,7 @@ def _pick_branch(branches: list[dict]) -> str | None:
         else:
             for i, b in enumerate(filtered, 1):
                 age = time_ago(b["date"])
-                console.print(f"  {i:>3}  {b['name']:<40} {age:<15} {b['author']}")
+                console.print(f"  {i:>3}  {b['name']:<40} {age:<15} {b['author']}", markup=False)
 
         console.print()
         try:
@@ -132,7 +133,7 @@ def switch(
     if len(selectable) == 1:
         target = selectable[0]["name"]
         try:
-            run_git(["switch", target])
+            run_git(["switch", "--", target])
             print_success(f"Switched to {target}")
         except GitError as e:
             print_error(f"Failed to switch: {e}")
@@ -146,7 +147,7 @@ def switch(
         raise typer.Exit(0)
 
     try:
-        run_git(["switch", selected])
+        run_git(["switch", "--", selected])
         print_success(f"Switched to {selected}")
     except GitError as e:
         print_error(f"Failed to switch: {e}")

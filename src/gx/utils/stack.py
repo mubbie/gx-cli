@@ -7,16 +7,15 @@ import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 import typer
 
 from gx.utils.git import (
     GitError,
-    branch_exists,
     get_common_dir,
     get_current_branch,
     get_head_branch,
-    get_merged_branches,
     run_git,
 )
 
@@ -71,7 +70,7 @@ def _migrate_config(data: dict) -> dict:
         branches: dict[str, dict] = {}
         for child, parent in data["relationships"].items():
             try:
-                parent_head = run_git(["merge-base", child, parent])
+                parent_head = run_git(["merge-base", f"refs/heads/{child}", f"refs/heads/{parent}"])
             except GitError:
                 parent_head = ""
             branches[child] = {"parent": parent, "parent_head": parent_head}
@@ -95,17 +94,32 @@ def load_stack_config() -> dict:
                 parent = entry.get("parent") if key == "branches" and isinstance(entry, dict) else entry
                 if not isinstance(parent, str) or not parent or (key == "branches" and not isinstance(entry, dict)):
                     raise ValueError(f"invalid parent for {child}")
+                if key == "branches" and not isinstance(entry.get("landed_parent"), (str, type(None))):
+                    raise ValueError(f"invalid landed_parent for {child}")
         data = _migrate_config(data)
         if "branches" not in data:
             data["branches"] = {}
-        if "metadata" not in data:
-            data["metadata"] = {"main_branch": get_head_branch()}
+        metadata = data.setdefault("metadata", {})
+        # As in the Go version, a missing or empty trunk is the head branch.
+        if not metadata.get("main_branch"):
+            metadata["main_branch"] = get_head_branch()
         return dict(data)
     except FileNotFoundError:
         return {"branches": {}, "metadata": {"main_branch": get_head_branch()}}
     except (ValueError, OSError) as exc:
         typer.echo(f"Cannot read {path}: {exc}. Repair stack.json before continuing.", err=True)
         raise typer.Exit(1) from exc
+
+
+def get_configured_trunk() -> str:
+    """The trunk recorded by gx init (--trunk), or "" when there is no readable stack config."""
+    try:
+        data = json.loads(_config_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    metadata = data.get("metadata") if isinstance(data, dict) else None
+    trunk = metadata.get("main_branch") if isinstance(metadata, dict) else None
+    return trunk if isinstance(trunk, str) else ""
 
 
 def save_stack_config(config: dict) -> None:
@@ -124,19 +138,11 @@ def record_relationship(child: str, parent: str) -> None:
     """Add or update a parent-child relationship with parent_head."""
     config = load_stack_config()
     try:
-        parent_head = run_git(["rev-parse", parent])
+        parent_head = run_git(["rev-parse", "--verify", "-q", f"refs/heads/{parent}"])
     except GitError:
         parent_head = ""
     config["branches"][child] = {"parent": parent, "parent_head": parent_head}
     save_stack_config(config)
-
-
-def update_parent_head(child: str, new_parent_head: str) -> None:
-    """Update the parent_head for a branch after sync/retarget."""
-    config = load_stack_config()
-    if child in config["branches"]:
-        config["branches"][child]["parent_head"] = new_parent_head
-        save_stack_config(config)
 
 
 def _get_branches(config: dict) -> dict:
@@ -171,6 +177,18 @@ def get_parent_head_config(config: dict, branch: str) -> str | None:
     return str(head) if head else None
 
 
+def get_landed_parent(branch: str) -> str:
+    """The deleted parent whose commits the branch may still carry, or "".
+
+    landed_parent is set when gx moved the branch to its parent because the old
+    parent, named here, was deleted after landing there. The branch may still
+    carry that parent's commits, up to parent_head; retarget leaves them out.
+    Syncing or retargeting the branch clears it.
+    """
+    entry = _get_branches(load_stack_config()).get(branch) or {}
+    return str(entry.get("landed_parent") or "")
+
+
 def get_children(branch: str) -> list[str]:
     """Return all branches that have this branch as their parent."""
     return get_children_config(load_stack_config(), branch)
@@ -186,8 +204,10 @@ def get_children_config(config: dict, branch: str) -> list[str]:
 
 def get_stack_chain(branch: str) -> list[str]:
     """Walk up from branch to root, return the full chain ordered root-first."""
-    config = load_stack_config()
-    branches = config["branches"]
+    return _chain(load_stack_config()["branches"], branch)
+
+
+def _chain(branches: dict, branch: str) -> list[str]:
     chain = [branch]
     visited: set[str] = {branch}
     current = branch
@@ -225,59 +245,137 @@ def get_descendants(branch: str) -> list[str]:
     return result
 
 
-def topo_sort(branches_list: list[str]) -> list[str]:
-    """Sort branches so parents always come before children (Kahn's algorithm)."""
-    config = load_stack_config()
+def topo_sort(branches_list: list[str], config: dict | None = None) -> list[str]:
+    """Sort branches so parents always come before children (Kahn's algorithm).
+
+    Branches that don't depend on each other keep the order they were given
+    in, so a chain like "main feature-a feature-b" without stack metadata
+    stays as written instead of being sorted by name.
+    """
+    if config is None:
+        config = load_stack_config()
     branches = config["branches"]
     branch_set = set(branches_list)
 
-    children_of: dict[str, list[str]] = {b: [] for b in branches_list}
+    children_of: dict[str, list[str]] = {}
     in_degree: dict[str, int] = {b: 0 for b in branches_list}
-
     for branch in branches_list:
-        if branch in branches:
-            parent = branches[branch]["parent"]
-            if parent in branch_set:
-                children_of.setdefault(parent, []).append(branch)
-                in_degree[branch] += 1
+        parent = branches.get(branch, {}).get("parent")
+        if parent in branch_set and parent != branch:
+            children_of.setdefault(parent, []).append(branch)
+            in_degree[branch] += 1
 
-    queue = sorted([b for b in branches_list if in_degree[b] == 0])
+    # Always take the earliest ready branch in input order.
     result: list[str] = []
-
-    while queue:
-        current = queue.pop(0)
-        result.append(current)
-        for child in sorted(children_of.get(current, [])):
+    done: set[str] = set()
+    while len(result) < len(branches_list):
+        ready = next((b for b in branches_list if b not in done and in_degree[b] == 0), None)
+        if ready is None:
+            # A cycle: append the rest as given.
+            result.extend(b for b in branches_list if b not in done)
+            break
+        done.add(ready)
+        result.append(ready)
+        for child in children_of.get(ready, []):
             in_degree[child] -= 1
-            if in_degree[child] == 0:
-                queue.append(child)
-
-    if len(result) != len(branches_list):
-        missing = set(branches_list) - set(result)
-        result.extend(sorted(missing))
-
     return result
 
 
-def remove_branch(branch: str) -> None:
-    """Remove a branch from config (both as child and parent)."""
-    config = load_stack_config()
+def _landed_in(branch: str, sha: str) -> bool:
+    """True if the commits up to sha are in branch or in origin/<branch>.
+
+    The remote has them first when a PR was merged and the local branch isn't
+    updated yet. Unknown counts as not landed.
+    """
+    from gx.utils.git import integrated
+
+    for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+        tip = run_git(["rev-parse", "--verify", "-q", ref], check=False)
+        if tip and integrated(tip, sha):
+            return True
+    return False
+
+
+def _remove_from_config(config: dict, branch: str, landed: Callable[[str, str], bool] | None = None) -> None:
+    """Drop branch from config and move its children onto its parent.
+
+    A child's parent_head marks where the child's own commits start, and
+    retarget leaves out everything before it. It still points at the removed
+    branch, which is right when that branch's work has landed in the new
+    parent: landed_parent then tells retarget there is something to leave out.
+    Otherwise parent_head is moved back to where the removed branch started,
+    so the child keeps those commits instead of losing them.
+    landed may be None to skip that check (the child keeps its parent_head).
+    """
     branches = config["branches"]
-    branches.pop(branch, None)
-    for child, meta in list(branches.items()):
-        if meta.get("parent") == branch:
+    entry = branches.pop(branch, None)
+    new_parent = entry["parent"] if entry else config.get("metadata", {}).get("main_branch", "")
+    removed_head = entry.get("parent_head", "") if entry else ""
+    removed_landed = entry.get("landed_parent", "") if entry else ""
+    for child in sorted(branches):
+        meta = branches[child]
+        if meta.get("parent") != branch:
+            continue
+        if not new_parent or new_parent in (child, branch):
             del branches[child]
+            continue
+        meta["parent"] = new_parent
+        if landed is None or not meta.get("parent_head"):
+            continue
+        if landed(new_parent, meta["parent_head"]):
+            meta["landed_parent"] = branch
+            continue
+        meta["parent_head"] = removed_head
+        meta.pop("landed_parent", None)
+        if removed_landed:
+            meta["landed_parent"] = removed_landed
+
+
+def cycle_from(config: dict, branch: str) -> list[str] | None:
+    """Follow parents up from branch; return the loop it runs into, e.g. [A, B, A]."""
+    branches = config.get("branches", {})
+    seen: dict[str, int] = {}
+    path: list[str] = []
+    cur = branch
+    while True:
+        if cur in seen:
+            return path[seen[cur]:] + [cur]
+        seen[cur] = len(path)
+        path.append(cur)
+        if cur not in branches:
+            return None
+        cur = branches[cur]["parent"]
+
+
+def remove_branch(branch: str) -> None:
+    """Remove a branch from the config.
+
+    Branches stacked on it are re-parented onto its parent, so deleting a
+    branch never drops the rest of its stack from the config.
+    """
+    config = load_stack_config()
+    _remove_from_config(config, branch, _landed_in)
     save_stack_config(config)
 
 
+def parents_first(config: dict, names: list[str]) -> list[str]:
+    """Sort names so that a branch comes after the ones it is stacked on.
+
+    Removed in that order, a child is always moved onto a branch that is
+    still there, where the check for landed commits can look.
+    """
+    return sorted(names, key=lambda b: (len(_chain(config["branches"], b)), b))
+
+
 def clean_deleted_branches() -> None:
-    """Remove entries for branches that no longer exist locally."""
+    """Remove entries for branches that no longer exist locally (re-parenting children)."""
     config = load_stack_config()
-    branches = config["branches"]
-    to_remove = [child for child in branches if not branch_exists(child)]
-    for branch in to_remove:
-        del branches[branch]
-    if to_remove:
+    output = run_git(["for-each-ref", "--format=%(refname)", "refs/heads/"], check=False)
+    existing = {ref[len("refs/heads/"):] for ref in output.splitlines() if ref.startswith("refs/heads/")}
+    gone = parents_first(config, [b for b in config["branches"] if b not in existing])
+    for branch in gone:
+        _remove_from_config(config, branch, _landed_in)
+    if gone:
         save_stack_config(config)
 
 
@@ -286,107 +384,83 @@ def clean_deleted_branches() -> None:
 # ---------------------------------------------------------------------------
 
 def build_branch_stack() -> BranchStack:
-    """Construct the full branch hierarchy with self-healing."""
+    """Construct the branch hierarchy for display.
+
+    Read-only: only branches recorded in stack.json (plus trunk and their
+    parents) are shown, and nothing is written back.
+    """
     main = get_head_branch()
     config = load_stack_config()
-    branches = config["branches"]
+    branches = {k: dict(v) for k, v in config["branches"].items()}
 
-    # Step 1: Get all local branches with SHAs
-    fmt = "%(refname:short)\t%(objectname)"
+    # All local branches with SHAs, in one call
+    fmt = "%(refname)\t%(objectname)"
     output = run_git(["for-each-ref", "--format=" + fmt, "refs/heads/"])
     branch_shas: dict[str, str] = {}
     for line in output.splitlines():
         parts = line.split("\t", 1)
-        if len(parts) == 2:
-            branch_shas[parts[0]] = parts[1]
+        if len(parts) == 2 and parts[0].startswith("refs/heads/"):
+            branch_shas[parts[0][len("refs/heads/"):]] = parts[1]
 
     if not branch_shas:
         return BranchStack(main_branch=main)
 
-    # Step 2: Clean stale entries
-    for child in list(branches.keys()):
+    # Ignore entries for deleted branches; show children of a deleted parent under trunk.
+    for child in list(branches):
         if child not in branch_shas:
             del branches[child]
+    for child, meta in branches.items():
+        if meta["parent"] not in branch_shas and meta["parent"] != main:
+            meta["parent"] = main
 
-    # Step 3: Self-heal unknown branches
-    config_changed = False
-    for branch in branch_shas:
-        if branch == main:
-            continue
-        if branch in branches and branches[branch]["parent"] in branch_shas:
-            continue
-        detected = _detect_parent(branch, main, branch_shas)
-        if detected:
-            try:
-                parent_head = run_git(["merge-base", branch, detected])
-            except GitError:
-                parent_head = ""
-            branches[branch] = {"parent": detected, "parent_head": parent_head}
-            config_changed = True
-
-    if config_changed:
-        save_stack_config(config)
-
-    # Step 4: Build nodes
     try:
         current = get_current_branch()
     except GitError:
         current = ""
 
     nodes: dict[str, BranchNode] = {}
-    for name, sha in branch_shas.items():
-        nodes[name] = BranchNode(name=name, commit_sha=sha, is_head=(name == current))
+    if main in branch_shas:
+        nodes[main] = BranchNode(name=main, commit_sha=branch_shas[main], is_head=(main == current))
+    for child, meta in branches.items():
+        for name in (child, meta["parent"]):
+            if name not in nodes and name in branch_shas:
+                nodes[name] = BranchNode(name=name, commit_sha=branch_shas[name], is_head=(name == current))
 
-    # Step 5: Wire up parent-child links (with cycle detection)
-    visited_edges: set[str] = set()
-    for child_name, meta in branches.items():
-        parent_name = meta["parent"]
-        edge = f"{child_name}->{parent_name}"
-        if edge in visited_edges:
-            continue
-        visited_edges.add(edge)
-        if child_name in nodes and parent_name in nodes:
-            nodes[parent_name].children.append(nodes[child_name])
+    for child, meta in branches.items():
+        if child in nodes and meta["parent"] in nodes:
+            nodes[meta["parent"]].children.append(nodes[child])
 
-    # Step 6: Calculate ahead/behind
-    for child_name, meta in branches.items():
-        parent_name = meta["parent"]
-        if child_name not in nodes or parent_name not in nodes:
+    # Ahead/behind per branch. A branch is merged into its parent exactly when
+    # it has no commits the parent lacks, so ahead == 0 gives the merged status
+    # without a separate `git branch --merged` call per parent.
+    for child, meta in branches.items():
+        parent = meta["parent"]
+        if child not in nodes or parent not in nodes:
             continue
         try:
-            ab = run_git([
-                "rev-list", "--left-right", "--count",
-                f"{child_name}...{parent_name}",
-            ])
-            ahead, behind = ab.split()
-            nodes[child_name].ahead = int(ahead)
-            nodes[child_name].behind = int(behind)
+            # SHAs, not names: a tag named like the branch would win.
+            ahead, behind = run_git(
+                ["rev-list", "--left-right", "--count", f"{nodes[child].commit_sha}...{nodes[parent].commit_sha}"]
+            ).split()
+            nodes[child].ahead = int(ahead)
+            nodes[child].behind = int(behind)
+            nodes[child].is_merged = nodes[child].ahead == 0
         except (GitError, ValueError):
             pass
-        try:
-            if child_name in get_merged_branches(parent_name):
-                nodes[child_name].is_merged = True
-        except GitError:
-            pass
 
-    # Step 7: Classify roots and orphans
-    children_in_config = set(branches.keys())
     roots: list[BranchNode] = []
     orphans: list[BranchNode] = []
-
     for name, node in nodes.items():
-        if name not in children_in_config:
+        if name not in branches:
             if node.children or name == main:
                 roots.append(node)
-            elif name != main:
+            else:
                 node.is_orphan = True
                 orphans.append(node)
 
     roots.sort(key=lambda n: (n.name != main, n.name))
 
-    def _sort_children(node: BranchNode, seen: set[str] | None = None) -> None:
-        if seen is None:
-            seen = set()
+    def _sort_children(node: BranchNode, seen: set[str]) -> None:
         if node.name in seen:
             return
         seen.add(node.name)
@@ -394,28 +468,8 @@ def build_branch_stack() -> BranchStack:
         for child in node.children:
             _sort_children(child, seen)
 
+    seen: set[str] = set()
     for root in roots:
-        _sort_children(root)
+        _sort_children(root, seen)
 
     return BranchStack(roots=roots, all_nodes=nodes, main_branch=main, orphans=orphans)
-
-
-def _detect_parent(
-    branch: str, main: str, branch_shas: dict[str, str],
-) -> str | None:
-    """Detect the most likely parent for a branch via merge-base."""
-    best_parent = None
-    best_distance = float("inf")
-    for candidate in branch_shas:
-        if candidate == branch:
-            continue
-        try:
-            mb = run_git(["merge-base", branch, candidate])
-            count_str = run_git(["rev-list", "--count", f"{mb}..{branch}"])
-            distance = int(count_str)
-            if distance < best_distance:
-                best_distance = distance
-                best_parent = candidate
-        except (GitError, ValueError):
-            continue
-    return best_parent

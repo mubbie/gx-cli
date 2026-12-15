@@ -45,16 +45,30 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+      - name: VERSION and pyproject.toml agree
+        run: |
+          file="$(tr -d '[:space:]' < VERSION)"
+          py="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          echo "VERSION=$file pyproject=$py"
+          test "$file" = "$py"
       - run: pip install ruff mypy
-      - run: ruff check src/
+      - run: ruff check src/ tests/
       - run: mypy src/gx/ --ignore-missing-imports
 
   python-test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.12"]
+        include:
+          # Oldest and newest Pythons the package claims to support.
+          # setup-python has no 3.9 builds for the newest Ubuntu image.
+          - os: ubuntu-24.04
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.13"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -63,3 +77,31 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: gx --version
       - run: python -m pytest tests/ -v
+
+  # Run the Go and Python CLIs against identical repos and compare the results.
+  parity:
+    name: parity (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        # Starting git is several times slower on the macOS runners, so they
+        # run fewer of the randomized tests.
+        include:
+          - os: ubuntu-latest
+            seeds: 50
+          - os: macos-latest
+            seeds: 8
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: go build -o "$RUNNER_TEMP/gx-go" .
+      - run: pip install -e ".[dev]"
+      - run: python -m pytest tests/test_parity.py tests/test_sync_invariants.py -v -n auto
+        env:
+          GX_SYNC_SEEDS: ${{ matrix.seeds }}
+          GX_GO_BIN: ${{ runner.temp }}/gx-go

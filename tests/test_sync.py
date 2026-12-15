@@ -165,3 +165,97 @@ def test_sync_without_push_remote_fails(stacked_repo, monkeypatch):
     assert result.exit_code == 1
     assert "Failed to push" in result.output
     assert "Stack sync complete" not in result.output
+
+
+def test_verify_synced_rejects_an_unknown_commit_count():
+    # count_new returns -1 when git can't count. That must fail the check
+    # (as in Go), not pass because the branch's own count is non-negative.
+    from gx.commands.sync import SyncState, _verify_synced
+
+    class Graph:
+        def is_ancestor(self, a: str, b: str) -> bool:
+            return True
+
+        def count_new(self, base: str, tip: str) -> int:
+            return -1
+
+    state = SyncState(chain=["main", "A"], parents=["", "main"], old_heads={}, own_commits={"A": 1})
+    state._heads = {"main": "m", "A": "a"}
+    state._graph = Graph()  # type: ignore[assignment]
+    assert _verify_synced(state, 1) is not None
+
+
+def test_restore_old_heads_keeps_work_made_after_the_sync_started(tmp_path, monkeypatch):
+    """A failed sync only puts back branches still where this run's rebase left them.
+
+    It used to reset every rewritten branch, including one the user had
+    changed since (a resolved conflict plus a new commit), losing that work.
+    """
+    from gx.commands.sync import SyncState, _restore_old_heads
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return run_git(list(args), cwd=repo).stdout.strip()
+
+    def commit(name):
+        (repo / name).write_text(name)
+        git("add", name)
+        git("commit", "-q", "-m", name)
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Test User")
+    git("config", "user.email", "test@example.com")
+    commit("base.txt")
+    git("checkout", "-q", "-b", "A")
+    commit("a.txt")
+    git("checkout", "-q", "-b", "B")
+    commit("b.txt")
+    old_a, old_b = git("rev-parse", "A"), git("rev-parse", "B")
+    commit("b2.txt")  # as if this run of sync had rewritten B
+    git("checkout", "-q", "A")
+    commit("a2.txt")  # the user's own work on A
+    new_a = git("rev-parse", "A")
+    git("checkout", "-q", "main")
+
+    monkeypatch.chdir(repo)
+    state = SyncState(
+        chain=["main", "A", "B"], parents=["", "main", "A"],
+        old_heads={"main": git("rev-parse", "main"), "A": old_a, "B": old_b},
+    )
+    state.note_rewritten(["B"])
+    assert _restore_old_heads(state) == (["B"], ["A"], [])
+    assert git("rev-parse", "A") == new_a
+    assert git("rev-parse", "B") == old_b
+
+
+@pytest.mark.parametrize("edit", [
+    lambda d: d["fork_points"].update(A=None),
+    lambda d: d["fork_points"].update(A=""),
+    lambda d: d["parents"].__setitem__(1, "ghost"),
+    lambda d: d["own_commits"].update(A="1"),
+    lambda d: d["own_commits"].update(A=True),
+    lambda d: d.update(stopped_at="ghost"),
+    lambda d: d.update(chain=None),
+], ids=["fork-null", "fork-empty", "parent-ghost", "count-string", "count-bool", "stopped-ghost", "chain-null"])
+def test_damaged_sync_state_is_refused_cleanly(git_repo, edit):
+    # Python crashed with a TypeError or KeyError on these, or read them.
+    from gx.commands.sync import _load_state
+    from gx.utils.git import GitError
+
+    sha = "a" * 40
+    data = {
+        "chain": ["main", "A"], "parents": ["", "main"],
+        "old_heads": {"main": sha, "A": sha}, "fork_points": {"A": sha}, "own_commits": {"A": 1},
+        "leases": {}, "original_branch": "A", "original_sha": sha, "stopped_at": "A",
+    }
+    path = git_repo / ".git" / "gx" / "sync_state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chdir(git_repo)
+    path.write_text(json.dumps(data))
+    assert _load_state() is not None
+    edit(data)
+    path.write_text(json.dumps(data))
+    with pytest.raises(GitError, match="can't read"):
+        _load_state()

@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import subprocess
 
-import pytest
 from typer.testing import CliRunner
 
 from gx.main import app
@@ -60,3 +59,14 @@ def test_context_not_git_repo(tmp_path):
     os.chdir(tmp_path)
     result = runner.invoke(app, ["context"])
     assert result.exit_code != 0
+
+
+def test_context_skips_a_trunk_that_does_not_exist(git_repo):
+    # With no main, master or develop the trunk falls back to "main"; Go
+    # printed "vs main: 0 ahead, 0 behind" for it.
+    run_git(["branch", "-m", "main", "trunk"], cwd=git_repo)
+    run_git(["checkout", "-b", "feature"], cwd=git_repo)
+    os.chdir(git_repo)
+    result = runner.invoke(app, ["context"])
+    assert result.exit_code == 0, result.output
+    assert "vs main" not in result.output

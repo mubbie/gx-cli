@@ -32,11 +32,11 @@ func runStack(cmd *cobra.Command, args []string) error {
 	newBranch := args[0]
 	parentBranch := args[1]
 
-	if git.BranchExists(newBranch) {
+	if git.LocalBranchExists(newBranch) {
 		ui.PrintError(fmt.Sprintf("Branch '%s' already exists.", newBranch))
 		return nil
 	}
-	if !git.BranchExists(parentBranch) {
+	if !git.LocalBranchExists(parentBranch) {
 		ui.PrintError(fmt.Sprintf("Parent branch '%s' does not exist.", parentBranch))
 		return nil
 	}
@@ -47,7 +47,8 @@ func runStack(cmd *cobra.Command, args []string) error {
 	if _, err := stack.Load(); err != nil {
 		return err
 	}
-	if _, err := git.Run("checkout", "-b", newBranch, parentBranch); err != nil {
+	// refs/heads/: a tag with the parent's name would otherwise win.
+	if _, err := git.Run("checkout", "-b", newBranch, "refs/heads/"+parentBranch); err != nil {
 		ui.PrintError(fmt.Sprintf("Failed to create branch: %s", err))
 		return nil
 	}

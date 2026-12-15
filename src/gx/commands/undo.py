@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import typer
+from rich.markup import escape
 
 from gx.utils.config import UNDO_HISTORY_MAX_ENTRIES
 from gx.utils.display import (
@@ -19,16 +20,15 @@ from gx.utils.display import (
     print_info,
     print_success,
     print_table,
-    print_warning,
 )
 from gx.utils.git import (
     GitError,
     ensure_git_repo,
+    get_current_branch,
     get_git_dir,
     get_last_commit,
-    get_reflog_entries,
-    is_clean_working_tree,
     run_git,
+    run_git_process,
     time_ago,
 )
 
@@ -57,7 +57,9 @@ def _save_history(entries: list[dict]) -> None:
     path = _history_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     entries = entries[-UNDO_HISTORY_MAX_ENTRIES:]
-    path.write_text(json.dumps({"entries": entries}, indent=2), encoding="utf-8")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"entries": entries}, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _add_history_entry(
@@ -66,9 +68,11 @@ def _add_history_entry(
     undo_command: str,
     pre_ref: str,
     post_ref: str,
+    index_tree: str = "",
+    branch: str = "",
 ) -> None:
     entries = _load_history()
-    entries.append({
+    entry = {
         "id": str(uuid.uuid4()),
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "action_detected": action_detected,
@@ -77,8 +81,51 @@ def _add_history_entry(
         "pre_state_ref": pre_ref,
         "post_state_ref": post_ref,
         "undone": False,
-    })
+        # The ref HEAD pointed at, so redo never moves a different branch
+        # that happens to point at the same commit.
+        "branch": branch,
+    }
+    if index_tree:
+        entry["index_tree"] = index_tree
+    entries.append(entry)
     _save_history(entries)
+
+
+def _state(type_: str, description: str, action_msg: str, args: list[str], shown: str = "") -> dict:
+    return {
+        "type": type_,
+        "description": description,
+        "command": shown or "git " + " ".join(args),
+        "args": args,
+        "action_msg": action_msg,
+    }
+
+
+UNMERGED_INDEX = (
+    "the index has unresolved conflicts (for example from `git stash pop`). "
+    "Resolve them with git add, or discard them with git restore, then run gx undo again"
+)
+
+
+class _UnmergedIndex(Exception):
+    """The index holds conflicts outside a merge, rebase or cherry-pick.
+
+    Those entries are not staged changes: resetting them would throw away the
+    conflict, and the index can't be saved for redo.
+    """
+
+
+def _head_ref() -> str:
+    """refs/heads/<branch>, or "HEAD" when detached."""
+    return run_git(["symbolic-ref", "-q", "HEAD"], check=False) or "HEAD"
+
+
+def _describe_ref(ref: str) -> str:
+    return "a detached HEAD" if ref == "HEAD" else ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+
+
+def _head_sha() -> str:
+    return run_git(["rev-parse", "--verify", "-q", "HEAD"], check=False)
 
 
 def _detect_state() -> dict | None:
@@ -90,83 +137,70 @@ def _detect_state() -> dict | None:
 
     # Priority 1: Active merge conflict
     if os.path.exists(os.path.join(git_dir, "MERGE_HEAD")):
-        return {
-            "type": "merge_conflict",
-            "description": "merge conflict in progress",
-            "command": "git merge --abort",
-            "action_msg": "Abort the merge. Returns to pre-merge state.",
-        }
+        return _state("merge_conflict", "merge conflict in progress",
+                      "Abort the merge. Returns to pre-merge state.", ["merge", "--abort"])
 
     # Priority 2: Rebase in progress
     rebase_merge = os.path.join(git_dir, "rebase-merge")
     rebase_apply = os.path.join(git_dir, "rebase-apply")
     if os.path.isdir(rebase_merge) or os.path.isdir(rebase_apply):
-        return {
-            "type": "rebase",
-            "description": "rebase in progress",
-            "command": "git rebase --abort",
-            "action_msg": "Abort the rebase. Returns to pre-rebase state.",
-        }
+        return _state("rebase", "rebase in progress",
+                      "Abort the rebase. Returns to pre-rebase state.", ["rebase", "--abort"])
+
+    if os.path.exists(os.path.join(git_dir, "CHERRY_PICK_HEAD")):
+        return _state("cherry_pick", "cherry-pick in progress",
+                      "Abort the cherry-pick. Returns to pre-cherry-pick state.", ["cherry-pick", "--abort"])
 
     # Priority 3: Staged files
+    if run_git(["ls-files", "--unmerged"], check=False):
+        raise _UnmergedIndex(UNMERGED_INDEX)
     staged = run_git(["diff", "--cached", "--name-only"])
     if staged:
         count = len(staged.splitlines())
-        return {
-            "type": "stage",
-            "description": f"{count} staged file{'s' if count != 1 else ''}",
-            "command": "git reset HEAD",
-            "action_msg": "Unstage all files. Changes stay in your working tree.",
-        }
+        # No "HEAD" argument, so this also works before the first commit.
+        return _state("stage", f"{count} staged file{'s' if count != 1 else ''}",
+                      "Unstage all files. Changes stay in your working tree.", ["reset", "-q"])
 
-    # Priority 4+: Walk reflog for recent actions
-    entries = get_reflog_entries(10)
-    for entry in entries:
-        action = entry.get("action", "")
-
-        # Amend
-        if "amend" in action.lower():
-            return {
-                "type": "amend",
-                "description": "amended commit",
-                "command": "git reset --soft HEAD@{1}",
-                "action_msg": "Restore pre-amend state. Your changes will be preserved.",
-            }
-
-        # Commit
-        if action.lower().startswith("commit"):
-            commit = get_last_commit()
-            if not commit:
-                continue
-            # Check for merge commit
-            try:
-                parents = run_git(["rev-list", "--parents", "-n", "1", "HEAD"])
-                parent_count = len(parents.split()) - 1
-            except GitError:
-                parent_count = 1
-
-            if parent_count >= 2:
-                return {
-                    "type": "merge_commit",
-                    "description": f'merge commit "{commit["message"]}" ({commit["short_hash"]})',
-                    "command": "git reset --hard HEAD~1",
-                    "action_msg": "Reset to before the merge commit. WARNING: this is a hard reset.",
-                    "needs_confirm_extra": True,
-                }
-
-            msg = commit["message"]
-            short = commit["short_hash"]
-            age = time_ago(commit["date"])
-            return {
-                "type": "commit",
-                "description": f'commit "{msg}" ({short}, {age})',
-                "command": "git reset --soft HEAD~1",
-                "action_msg": "Soft reset to previous commit. Your changes will be preserved in staging.",
-            }
-
-        continue  # Skip non-matching entries and check subsequent ones
-
-    return None
+    # Priority 4: the newest reflog entry of the current branch (of HEAD when
+    # detached). Only that entry describes the commit HEAD points at now:
+    # older entries may belong to other branches (checkouts are logged in
+    # HEAD's reflog), so resetting to them would move this branch somewhere
+    # unrelated.
+    try:
+        branch = get_current_branch()
+        ref, short = f"refs/heads/{branch}", branch
+    except GitError:
+        ref, short = "HEAD", "HEAD"
+    action = run_git(["reflog", "show", "--format=%gs", "-n", "1", ref, "--"], check=False).lower()
+    is_commit = action.startswith("commit")
+    is_merge = action.startswith("merge ")
+    if (not is_commit and not is_merge) or action.startswith("commit (initial)"):
+        return None
+    commit = get_last_commit()
+    if not commit:
+        return None
+    # Check for an amend first: amending a merge commit leaves a commit with
+    # two parents, and undoing that must restore the merge as it was before
+    # the amend, not drop the merge.
+    if action.startswith("commit (amend)"):
+        return _state("amend", "amended commit", "Restore pre-amend state. Your changes will be preserved.",
+                      ["reset", "--soft", f"{ref}@{{1}}"], shown=f"git reset --soft {short}@{{1}}")
+    parents = run_git(["rev-list", "--parents", "-n", "1", "HEAD"], check=False).split()
+    if len(parents) > 2:
+        return _state(
+            "merge_commit", f'merge commit "{commit["message"]}" ({commit["short_hash"]})',
+            "Reset to before the merge commit. Uncommitted changes are kept; git refuses if they would be overwritten.",
+            ["reset", "--keep", "HEAD~1"],
+        )
+    if is_merge or len(parents) < 2:
+        # A fast-forward merge or a root commit: there is no single commit to drop.
+        return None
+    msg = commit["message"]
+    short_hash = commit["short_hash"]
+    age = time_ago(commit["date"])
+    return _state("commit", f'commit "{msg}" ({short_hash}, {age})',
+                  "Soft reset to previous commit. Your changes will be preserved in staging.",
+                  ["reset", "--soft", "HEAD~1"])
 
 
 def undo(
@@ -184,16 +218,20 @@ def undo(
         _show_history()
         return
 
-    state = _detect_state()
+    try:
+        state = _detect_state()
+    except _UnmergedIndex as e:
+        print_error(f"Can't undo: {e}.")
+        raise typer.Exit(1)
     if state is None:
         print_info("Nothing to undo.")
         raise typer.Exit(0)
 
     console.print()
-    console.print(f"[bold]Detected:[/bold] {state['description']}")
+    console.print(f"[bold]Detected:[/bold] {escape(state['description'])}")
     console.print()
-    console.print(f"  Action:  {state['action_msg']}")
-    console.print(f"  Command: {state['command']}")
+    console.print(f"  Action:  {state['action_msg']}", markup=False)
+    console.print(f"  Command: {state['command']}", markup=False)
 
     if dry_run:
         print_dry_run([
@@ -207,24 +245,28 @@ def undo(
         raise typer.Exit(0)
 
     # Capture pre-state
-    try:
-        pre_ref = run_git(["rev-parse", "HEAD"])
-    except GitError:
-        pre_ref = ""
+    pre_ref = _head_sha()
+
+    index_tree = ""
+    if state["type"] == "stage":
+        # Remember the exact index so redo can restore it. Without it a redo
+        # could only guess, so don't unstage anything.
+        try:
+            index_tree = run_git(["write-tree"])
+        except GitError as e:
+            print_error(f"Can't record the staged files, so nothing was unstaged: {e}")
+            raise typer.Exit(1)
+    branch_ref = _head_ref()
 
     # Execute the undo
     try:
-        cmd_parts = state["command"].replace("git ", "").split()
-        run_git(cmd_parts)
+        run_git(state["args"])
     except GitError as e:
         print_error(f"Undo failed: {e}")
         raise typer.Exit(1)
 
     # Capture post-state
-    try:
-        post_ref = run_git(["rev-parse", "HEAD"])
-    except GitError:
-        post_ref = ""
+    post_ref = _head_sha()
 
     # Record history
     _add_history_entry(
@@ -233,6 +275,8 @@ def undo(
         undo_command=state["command"],
         pre_ref=pre_ref,
         post_ref=post_ref,
+        index_tree=index_tree,
+        branch=branch_ref,
     )
 
     console.print()
@@ -245,6 +289,8 @@ def undo(
         print_success("Merge aborted. Working tree restored to pre-merge state.")
     elif state["type"] == "rebase":
         print_success("Rebase aborted. Working tree restored to pre-rebase state.")
+    elif state["type"] == "cherry_pick":
+        print_success("Cherry-pick aborted.")
     elif state["type"] == "amend":
         print_success("Restored pre-amend state.")
     elif state["type"] == "merge_commit":
@@ -277,51 +323,66 @@ def redo() -> None:
         print_info("Nothing to redo.")
         raise typer.Exit(0)
 
-    # Validate state
-    try:
-        current_head = run_git(["rev-parse", "HEAD"])
-    except GitError:
-        current_head = ""
+    action_type = last_undo.get("action_detected", "")
+    if action_type in ("merge_conflict", "rebase", "cherry_pick"):
+        print_info("An aborted merge, rebase or cherry-pick can't be redone. Start it again with git.")
+        raise typer.Exit(0)
 
-    if current_head and last_undo.get("post_state_ref") and current_head != last_undo["post_state_ref"]:
+    recorded_ref = last_undo.get("branch", "")
+    if not recorded_ref:
+        print_error("Cannot redo. This undo was recorded by an older gx that did not note the branch.")
+        print_info("Use `gx undo --history` to review past actions.")
+        raise typer.Exit(1)
+    current_ref = _head_ref()
+    if current_ref != recorded_ref:
+        print_error(
+            f"Cannot redo. The undo was made on {_describe_ref(recorded_ref)}, "
+            f"but you are on {_describe_ref(current_ref)}."
+        )
+        console.print(f"  Switch back to {_describe_ref(recorded_ref)} first.", markup=False)
+        raise typer.Exit(1)
+
+    current_head = _head_sha()
+    post_ref = last_undo.get("post_state_ref", "")
+    if current_head != post_ref:
         print_error("Cannot redo. Repo state has changed since last undo.")
-        console.print(f"  Expected HEAD at {last_undo['post_state_ref'][:7]}, but found {current_head[:7]}.")
+        console.print(f"  Expected HEAD at {post_ref[:7]}, but found {current_head[:7]}.")
         console.print("  You may have run other git commands since the undo.")
         print_info("Use `gx undo --history` to review past actions.")
         raise typer.Exit(1)
 
+    pre_ref = last_undo.get("pre_state_ref", "")
+    if action_type == "stage":
+        tree = last_undo.get("index_tree", "")
+        if not tree:
+            print_error("Cannot redo. The staged files were not recorded.")
+            raise typer.Exit(1)
+        # read-tree replaces the whole index: refuse if anything was staged
+        # since the undo, rather than silently unstage it.
+        if run_git_process(["diff", "--cached", "--quiet"]).returncode != 0:
+            print_error("Cannot redo. Files have been staged since the undo; redo would replace them.")
+            raise typer.Exit(1)
+        args = ["read-tree", tree]
+    elif not pre_ref:
+        print_error("Cannot redo. No pre-state reference found.")
+        raise typer.Exit(1)
+    elif action_type == "merge_commit":
+        args = ["reset", "--keep", pre_ref]
+    else:
+        args = ["reset", "--soft", pre_ref]
+
     console.print()
-    console.print(f"[bold]Redoing:[/bold] {last_undo['description']}")
+    console.print(f"[bold]Redoing:[/bold] {escape(last_undo['description'])}")
 
     if not confirm_action("Proceed with redo?"):
         print_info("Cancelled.")
         raise typer.Exit(0)
 
-    # Check for uncommitted changes before hard reset
-    if not is_clean_working_tree():
-        print_warning("You have uncommitted changes that would be lost by redo.")
-        if not confirm_action("Proceed anyway?"):
-            print_info("Cancelled.")
-            raise typer.Exit(0)
-
-    # Redo by resetting to pre-state
-    pre_ref = last_undo.get("pre_state_ref", "")
-    if not pre_ref:
-        print_error("Cannot redo. No pre-state reference found.")
-        raise typer.Exit(1)
-
-    action_type = last_undo.get("action_detected", "")
-
+    # None of these touch uncommitted changes in the working tree: --soft
+    # leaves it alone, --keep refuses instead of overwriting local edits, and
+    # read-tree only replaces the index (checked above to hold nothing new).
     try:
-        if action_type == "commit":
-            # Re-commit the staged changes with original message
-            # First go back to the pre-undo state
-            run_git(["reset", "--hard", pre_ref])
-        elif action_type == "stage":
-            # Re-stage: add all back
-            run_git(["add", "-A"])
-        else:
-            run_git(["reset", "--hard", pre_ref])
+        run_git(args)
     except GitError as e:
         print_error(f"Redo failed: {e}")
         raise typer.Exit(1)
@@ -345,7 +406,7 @@ def _show_history() -> None:
     console.print()
 
     rows = []
-    for i, entry in enumerate(reversed(entries[:10]), 1):
+    for i, entry in enumerate(reversed(entries[-10:]), 1):
         ts = time_ago(entry.get("timestamp", ""))
         action = entry.get("action_detected", "?")
         desc = entry.get("description", "")

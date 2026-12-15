@@ -11,8 +11,8 @@ var spinnerFrames = []string{"⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "�
 // Spinner shows an animated indicator while work is in progress.
 // Has a 200ms grace period before showing to avoid flashing on fast operations.
 type Spinner struct {
-	stop    chan struct{}
-	done    sync.WaitGroup
+	stop chan struct{}
+	done sync.WaitGroup
 }
 
 // StartSpinner begins a spinner that appears after 200ms.

@@ -1,6 +1,7 @@
 package stack
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
@@ -36,12 +37,14 @@ func BuildTree() *BranchStack {
 	}
 
 	// Get all local branches with SHAs
-	output := git.RunUnchecked("for-each-ref", "--format=%(refname:short)\t%(objectname)", "refs/heads/")
+	// Full ref names: %(refname:short) turns a branch into "heads/<name>"
+	// when a tag has the same name, and the branch would drop out of the tree.
+	output := git.RunUnchecked("for-each-ref", "--format=%(refname)\t%(objectname)", "refs/heads/")
 	branchSHAs := make(map[string]string)
 	for _, line := range strings.Split(output, "\n") {
 		parts := strings.SplitN(line, "\t", 2)
-		if len(parts) == 2 && parts[0] != "" {
-			branchSHAs[parts[0]] = parts[1]
+		if name, ok := strings.CutPrefix(parts[0], "refs/heads/"); ok && len(parts) == 2 && name != "" {
+			branchSHAs[name] = parts[1]
 		}
 	}
 
@@ -98,21 +101,20 @@ func BuildTree() *BranchStack {
 		}
 	}
 
-	// Calculate ahead/behind and merged status
-	// Batch merged check: one call per unique parent instead of per child
-	mergedCache := map[string]map[string]bool{} // parent -> set of merged branches
+	// Calculate ahead/behind. A branch is merged into its parent exactly when
+	// it has no commits the parent lacks, so ahead == 0 gives the merged
+	// status without a separate `git branch --merged` call per parent.
 	for childName, meta := range cfg.Branches {
 		child, childOK := nodes[childName]
-		_, parentOK := nodes[meta.Parent]
+		parent, parentOK := nodes[meta.Parent]
 		if childOK && parentOK {
-			child.Ahead, child.Behind = git.AheadBehind(childName, meta.Parent)
-
-			// Cache merged branches per parent
-			if _, ok := mergedCache[meta.Parent]; !ok {
-				mergedCache[meta.Parent] = git.MergedBranches(meta.Parent)
+			// SHAs, not names: a tag named like the branch would win.
+			out, err := git.Run("rev-list", "--left-right", "--count", child.SHA+"..."+parent.SHA)
+			if err != nil {
+				continue
 			}
-			if mergedCache[meta.Parent][childName] {
-				child.IsMerged = true
+			if n, _ := fmt.Sscanf(out, "%d %d", &child.Ahead, &child.Behind); n == 2 {
+				child.IsMerged = child.Ahead == 0
 			}
 		}
 	}
@@ -170,4 +172,3 @@ func BuildTree() *BranchStack {
 		Orphans:    orphans,
 	}
 }
-

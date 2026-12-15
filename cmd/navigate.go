@@ -154,12 +154,13 @@ func runBottom(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	// Walk down toward trunk
+	// Walk down to the bottom-most tracked branch: the one whose parent is
+	// trunk or the untracked branch the stack starts from.
 	target := current
 	visited := map[string]bool{current: true}
 	for {
 		p := cfg.ParentOf(target)
-		if p == "" || p == head {
+		if p == "" || p == head || (!visited[p] && cfg.ParentOf(p) == "") {
 			break
 		}
 		if visited[p] {
@@ -167,10 +168,6 @@ func runBottom(cmd *cobra.Command, args []string) error {
 			break
 		}
 		visited[p] = true
-		if cfg.ParentOf(p) == "" || cfg.ParentOf(p) == head {
-			target = p
-			break
-		}
 		target = p
 	}
 

@@ -69,7 +69,7 @@ func runSwitch(cmd *cobra.Command, args []string) error {
 	}
 
 	if len(selectable) == 1 {
-		if _, err := git.Run("switch", selectable[0].name); err != nil {
+		if _, err := git.Run("switch", "--", selectable[0].name); err != nil {
 			ui.PrintError(fmt.Sprintf("Failed to switch: %s", err))
 			return nil
 		}
@@ -83,7 +83,7 @@ func runSwitch(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	if _, err := git.Run("switch", selected); err != nil {
+	if _, err := git.Run("switch", "--", selected); err != nil {
 		ui.PrintError(fmt.Sprintf("Failed to switch: %s", err))
 		return nil
 	}
@@ -92,14 +92,15 @@ func runSwitch(cmd *cobra.Command, args []string) error {
 }
 
 func getBranches() []branchInfo {
-	out := git.RunUnchecked("branch", "--format=%(refname:short)\t%(authordate:iso8601)\t%(authorname)", "--sort=-committerdate")
+	out := git.RunUnchecked("for-each-ref", "--format=%(refname)\t%(authordate:iso8601)\t%(authorname)", "--sort=-committerdate", "refs/heads/")
 	current, _ := git.CurrentBranch()
 	var branches []branchInfo
 	for _, line := range strings.Split(out, "\n") {
 		parts := strings.SplitN(line, "\t", 3)
-		if len(parts) < 3 || parts[0] == "" {
+		if len(parts) < 3 || !strings.HasPrefix(parts[0], "refs/heads/") {
 			continue
 		}
+		parts[0] = strings.TrimPrefix(parts[0], "refs/heads/")
 		branches = append(branches, branchInfo{
 			name:    parts[0],
 			date:    parts[1],
@@ -180,4 +181,3 @@ func pickBranch(branches []branchInfo) string {
 		query = strings.ToLower(choice)
 	}
 }
-

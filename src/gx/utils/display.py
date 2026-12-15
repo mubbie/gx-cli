@@ -6,6 +6,7 @@ import os
 import sys
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from rich.theme import Theme
 
@@ -38,27 +39,31 @@ console = Console(
 def confirm_action(message: str) -> bool:
     """Show a yes/no confirmation prompt. Returns True if user confirms."""
     try:
-        response = console.input(f"\n? {message} \\[y/N] ")
+        response = console.input(f"\n? {escape(message)} \\[y/N] ")
         return response.strip().lower() in ("y", "yes")
     except (EOFError, KeyboardInterrupt):
         console.print()
         return False
 
 
+# Messages are plain text: they carry branch names and git's own output, and
+# Rich would take "[rejected]" or "[branch]" in them for markup and drop it.
+
+
 def print_success(message: str) -> None:
-    console.print(f"[success]OK[/success] {message}")
+    console.print(f"[success]OK[/success] {escape(message)}")
 
 
 def print_error(message: str) -> None:
-    console.print(f"[error]ERROR[/error] {message}")
+    console.print(f"[error]ERROR[/error] {escape(message)}")
 
 
 def print_warning(message: str) -> None:
-    console.print(f"[warning]WARN[/warning] {message}")
+    console.print(f"[warning]WARN[/warning] {escape(message)}")
 
 
 def print_info(message: str) -> None:
-    console.print(f"[info]>[/info] {message}")
+    console.print(f"[info]>[/info] {escape(message)}")
 
 
 def print_dry_run(actions: list[str]) -> None:
@@ -66,14 +71,16 @@ def print_dry_run(actions: list[str]) -> None:
     console.print("[dry_run]DRY RUN. No changes will be made[/dry_run]")
     console.print()
     for action in actions:
-        console.print(f"  {action}")
+        console.print(f"  {escape(action)}")
     console.print()
 
 
 def print_table(headers: list[str], rows: list[list[str]], title: str | None = None) -> None:
-    table = Table(title=title, show_header=True, header_style="bold", padding=(0, 2))
+    # The title can hold a path ("Ownership of src/[id]/page.tsx"): plain text too.
+    table = Table(title=escape(title) if title else None, show_header=True, header_style="bold", padding=(0, 2))
     for header in headers:
-        table.add_column(header)
+        table.add_column(escape(header))
     for row in rows:
-        table.add_row(*row)
+        # Cells are data (commit messages, author names), never markup.
+        table.add_row(*(escape(cell) for cell in row))
     console.print(table)

@@ -34,15 +34,43 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("git %s failed: %v", strings.Join(e.Args, " "), e.Err)
 }
 
+// nonInteractiveEnv is added to the environment of every git command gx
+// runs. gx captures git's output and never hands it the terminal, so a
+// credential prompt or an editor would wait forever for input nobody can
+// type: with these set, git fails at once and says why instead.
+var nonInteractiveEnv = []string{
+	"GIT_TERMINAL_PROMPT=0",
+	"GIT_EDITOR=true",
+	"GIT_SEQUENCE_EDITOR=:",
+}
+
+// authHint is appended to git's error when it needed a password it was not
+// allowed to prompt for.
+const authHint = "gx runs git without a terminal, so git can't ask for a username or password. " +
+	"Set up a credential helper or an SSH key for this remote, or run the git command yourself once to sign in."
+
+func command(args ...string) *exec.Cmd {
+	cmd := exec.Command("git", args...)
+	cmd.Env = append(os.Environ(), nonInteractiveEnv...)
+	return cmd
+}
+
+func newError(args []string, stderr string, err error) *Error {
+	if strings.Contains(stderr, "terminal prompts disabled") {
+		stderr += "\n" + authHint
+	}
+	return &Error{Args: args, Stderr: stderr, Err: err}
+}
+
 // Run executes a git command and returns trimmed stdout.
 func Run(args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+	cmd := command(args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		return "", &Error{Args: args, Stderr: strings.TrimSpace(stderr.String()), Err: err}
+		return "", newError(args, strings.TrimSpace(stderr.String()), err)
 	}
 	return strings.TrimSpace(stdout.String()), nil
 }
@@ -50,11 +78,12 @@ func Run(args ...string) (string, error) {
 // RunCombined executes a git command and returns combined stdout+stderr.
 // Used for rebase operations that need to capture conflict output.
 func RunCombined(args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+	cmd := command(args...)
 	out, err := cmd.CombinedOutput()
 	output := strings.TrimSpace(string(out))
 	if err != nil {
-		return output, &Error{Args: args, Stderr: output, Err: err}
+		e := newError(args, output, err)
+		return e.Stderr, e
 	}
 	return output, nil
 }
@@ -86,10 +115,12 @@ func EnsureRepo() error {
 	return nil
 }
 
-// CurrentBranch returns the current branch name.
+// CurrentBranch returns the current branch name. It reads the full ref:
+// `symbolic-ref --short` returns "heads/<name>" when a tag has the same name.
 func CurrentBranch() (string, error) {
-	branch, err := Run("symbolic-ref", "--short", "HEAD")
-	if err != nil || branch == "" {
+	ref, err := Run("symbolic-ref", "-q", "HEAD")
+	branch, ok := strings.CutPrefix(ref, "refs/heads/")
+	if err != nil || !ok || branch == "" {
 		return "", fmt.Errorf("HEAD is detached. Not on any branch")
 	}
 	return branch, nil
@@ -115,20 +146,22 @@ func detectHeadBranch() string {
 	if out != "" {
 		// Output is e.g. "refs/remotes/origin/main"
 		name := strings.TrimPrefix(out, "refs/remotes/origin/")
-		if name != "" && BranchExists(name) {
+		if name != "" && LocalBranchExists(name) {
 			return name
 		}
 	}
 
 	for _, name := range []string{"main", "master", "develop"} {
-		if BranchExists(name) {
+		if LocalBranchExists(name) {
 			return name
 		}
 	}
 
-	// Last resort: use whatever branch HEAD is on
-	if branch, err := CurrentBranch(); err == nil && branch != "" {
-		return branch
+	// The branch new repositories start on. Never the checked-out branch:
+	// commands treat the head branch as the trunk, and sync, nuke and sweep
+	// refuse to rebase or delete it.
+	if name := RunUnchecked("config", "--get", "init.defaultBranch"); name != "" && LocalBranchExists(name) {
+		return name
 	}
 	return "main"
 }
@@ -181,21 +214,30 @@ func CommonDir() (string, error) {
 	return filepath.Clean(out), nil
 }
 
-// BranchExists checks if a local branch exists.
-func BranchExists(name string) bool {
-	_, err := Run("rev-parse", "--verify", name)
+// RefExists reports whether name resolves to a commit: a branch, a tag, a
+// remote-tracking ref or a SHA. Use LocalBranchExists for branches.
+func RefExists(name string) bool {
+	ref := BranchRef(name)
+	if strings.HasPrefix(ref, "-") {
+		// Not a branch, tag or remote-tracking ref, and git would read it as an option.
+		return false
+	}
+	_, err := Run("rev-parse", "--verify", "--quiet", ref+"^{commit}")
 	return err == nil
 }
 
-// RemoteBranchExists checks if a remote branch exists.
+// RemoteBranchExists checks if the remote-tracking ref origin/<name> exists.
+// The name is matched exactly, never as a glob.
 func RemoteBranchExists(name string) bool {
-	out := RunUnchecked("branch", "-r", "--list", "origin/"+name)
-	return strings.TrimSpace(out) != ""
+	_, err := Run("rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+name)
+	return err == nil
 }
 
 // IsClean returns true if the working tree has no uncommitted changes.
+// Untracked files count whatever status.showUntrackedFiles says: one in the
+// way of a checkout would stop a sync half-way.
 func IsClean() bool {
-	out := RunUnchecked("status", "--porcelain")
+	out := RunUnchecked("status", "--porcelain", "--untracked-files=normal")
 	return out == ""
 }
 
@@ -234,14 +276,31 @@ func AheadBehind(a, b string) (ahead, behind int) {
 	return
 }
 
+// UpstreamRef returns the remote-tracking ref a local branch tracks, as a
+// full ref and as its short name (e.g. "origin/main"), or "" when the branch
+// tracks nothing or that ref doesn't exist. It reads the branch's ref instead
+// of <branch>@{upstream}, which git takes for an option when the branch is
+// called "-x".
+func UpstreamRef(branch string) (full, short string) {
+	out := RunUnchecked("for-each-ref", "--format=%(upstream)%09%(upstream:short)", "refs/heads/"+branch)
+	line, _, _ := strings.Cut(out, "\n")
+	full, short, _ = strings.Cut(line, "\t")
+	if !strings.HasPrefix(full, "refs/") {
+		return "", ""
+	}
+	if _, err := Run("rev-parse", "--verify", "--quiet", full); err != nil {
+		return "", ""
+	}
+	return full, short
+}
+
 // IsCommitPushed checks if HEAD exists on the remote tracking branch.
 func IsCommitPushed() bool {
 	branch, err := CurrentBranch()
 	if err != nil {
 		return false
 	}
-	tracking := RunUnchecked("rev-parse", "--abbrev-ref", branch+"@{upstream}")
-	if tracking == "" {
+	if full, _ := UpstreamRef(branch); full == "" {
 		return false
 	}
 	out := RunUnchecked("branch", "-r", "--contains", "HEAD")
@@ -315,21 +374,25 @@ func BranchUpstream(branch string) (remote, remoteBranch string, ok bool) {
 }
 
 // CheckUpstream reports whether the local branch is behind its remote
-// counterpart. When fetch is true it first runs `git fetch <remote> <branch>`
-// so the comparison uses the remote's current state rather than a stale
-// remote-tracking ref.
+// counterpart. When fetch is true it first fetches the remote branch into its
+// remote-tracking ref, so the comparison uses the remote's current state
+// rather than a stale remote-tracking ref.
 func CheckUpstream(branch string, fetch bool) UpstreamStatus {
 	var st UpstreamStatus
 	remote, remoteBranch, ok := BranchUpstream(branch)
 	if !ok {
 		return st
 	}
+	ref := "refs/remotes/" + remote + "/" + remoteBranch
 	if fetch {
-		if _, err := Run("fetch", "--quiet", remote, remoteBranch); err != nil {
+		// A full refspec: with a bare name git would fetch a tag of the same
+		// name instead, into FETCH_HEAD only, and a name like "-x" would be
+		// read as an option.
+		args := append([]string{"fetch", "--quiet"}, NotAnOption(remote)...)
+		if _, err := Run(append(args, "+refs/heads/"+remoteBranch+":"+ref)...); err != nil {
 			st.FetchErr = err
 		}
 	}
-	ref := "refs/remotes/" + remote + "/" + remoteBranch
 	if _, err := Run("rev-parse", "--verify", "--quiet", ref); err != nil {
 		return st
 	}

@@ -2,16 +2,37 @@ package cmd
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/mubbie/gx-cli/internal/git"
 	"github.com/mubbie/gx-cli/internal/ui"
 )
 
-// handleRebaseConflict prints conflict info and resolution steps.
-func handleRebaseConflict(remaining []string) {
+// handleRebaseConflict prints conflict info and resolution steps, ending
+// with next (the gx command that picks up where this one stopped). When git
+// refused to start the rebase at all (a locked index, a failing pre-rebase
+// hook, an unknown upstream) there is nothing to continue, so it prints
+// git's output instead of conflict instructions.
+func handleRebaseConflict(output, next string) {
+	if !git.RebaseInProgress() {
+		ui.PrintError("Rebase failed before it started.")
+		if output != "" {
+			fmt.Println()
+			for _, line := range strings.Split(output, "\n") {
+				fmt.Printf("  %s\n", line)
+			}
+		}
+		return
+	}
 	ui.PrintError("Rebase conflict encountered")
 	fmt.Println()
+	// Say which commit it is: when git rebase --skip is the way out, the user
+	// must know whose commit they are about to leave out.
+	if commit := git.RunUnchecked("log", "-1", "--no-show-signature", "--format=%H %s", "REBASE_HEAD"); commit != "" {
+		sha, subject, _ := strings.Cut(commit, " ")
+		fmt.Printf("  Stopped at commit: %s %s\n\n", safeShort(sha, 7), subject)
+	}
 	conflicts := git.RunUnchecked("diff", "--name-only", "--diff-filter=U")
 	if conflicts != "" {
 		fmt.Println("  Conflicting files:")
@@ -24,10 +45,18 @@ func handleRebaseConflict(remaining []string) {
 	}
 	fmt.Println("  To resolve:")
 	fmt.Println("    1. Fix the conflicts in the listed files")
-	fmt.Println("    2. Run: git add . && git rebase --continue")
-	if len(remaining) > 1 {
-		fmt.Printf("    3. Run: gx sync %s\n", strings.Join(remaining, " "))
+	fmt.Println("    2. Run: git add <files> && git rebase --continue")
+	fmt.Printf("    3. Run: %s\n", next)
+	fmt.Println("  To give up instead: git rebase --abort")
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
 	}
+	sort.Strings(keys)
+	return keys
 }
 
 // requireBranch checks we're in a repo and returns current branch.
@@ -53,7 +82,7 @@ func warnIfDirty() {
 
 // switchTo checks out a branch and prints the result.
 func switchTo(target string) error {
-	if _, err := git.Run("checkout", target); err != nil {
+	if err := git.Checkout(target); err != nil {
 		ui.PrintError("Failed to switch: " + err.Error())
 		return err
 	}

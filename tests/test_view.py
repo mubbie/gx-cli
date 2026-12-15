@@ -92,3 +92,18 @@ def test_view_not_git_repo(tmp_path):
     os.chdir(tmp_path)
     result = runner.invoke(app, ["view"])
     assert result.exit_code != 0
+
+
+@pytest.mark.parametrize("metadata", [{"main_branch": ""}, {}])
+def test_view_compares_against_the_head_branch_without_a_trunk(git_repo, metadata):
+    # An empty or missing main_branch left out the comparison (Go uses the
+    # head branch).
+    os.chdir(git_repo)
+    run_git(["branch", "-m", "main", "master"], cwd=git_repo)
+    run_git(["checkout", "-q", "-b", "feature"], cwd=git_repo)
+    gx_dir = git_repo / ".git" / "gx"
+    gx_dir.mkdir(parents=True, exist_ok=True)
+    (gx_dir / "stack.json").write_text(json.dumps({"branches": {}, "metadata": metadata}))
+    result = runner.invoke(app, ["view"])
+    assert result.exit_code == 0
+    assert "vs master:" in result.output

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-import fnmatch
+import re
+from typing import Optional
 
 import typer
+from rich.markup import escape
 
 from gx.utils.display import (
     confirm_action,
@@ -18,6 +20,7 @@ from gx.utils.display import (
 from gx.utils.git import (
     GitError,
     branch_exists,
+    branch_ref,
     ensure_git_repo,
     get_current_branch,
     get_head_branch,
@@ -25,11 +28,14 @@ from gx.utils.git import (
     run_git,
     time_ago,
 )
+from gx.utils.stack import get_configured_trunk, load_stack_config, parents_first
 
 
 def _get_local_branches() -> list[str]:
-    output = run_git(["branch", "--format=%(refname:short)"])
-    return [b.strip() for b in output.splitlines() if b.strip()]
+    # Full ref names: %(refname:short) turns a branch into "heads/<name>"
+    # when a tag has the same name.
+    output = run_git(["for-each-ref", "--format=%(refname)", "refs/heads/"])
+    return [ref[len("refs/heads/"):] for ref in output.splitlines() if ref.startswith("refs/heads/")]
 
 
 def _get_branch_info(branch: str) -> dict:
@@ -48,7 +54,7 @@ def _get_branch_info(branch: str) -> dict:
 
     # Last commit info
     try:
-        ref = branch if info["local"] else f"origin/{branch}"
+        ref = f"refs/heads/{branch}" if info["local"] else f"refs/remotes/origin/{branch}"
         log_out = run_git(["log", "-1", "--format=%h %s %aI", ref], check=False)
         if log_out:
             parts = log_out.split(" ", 2)
@@ -64,8 +70,8 @@ def _get_branch_info(branch: str) -> dict:
     # Count unmerged commits
     try:
         head = get_head_branch()
-        ref = branch if info["local"] else f"origin/{branch}"
-        count_output = run_git(["rev-list", "--count", f"{head}..{ref}"], check=False)
+        ref = f"refs/heads/{branch}" if info["local"] else f"refs/remotes/origin/{branch}"
+        count_output = run_git(["rev-list", "--count", f"{branch_ref(head)}..{ref}"], check=False)
         info["unmerged_commits"] = int(count_output) if count_output else 0
     except (GitError, ValueError):
         info["unmerged_commits"] = 0
@@ -73,27 +79,84 @@ def _get_branch_info(branch: str) -> dict:
     return info
 
 
-def _resolve_branches(pattern: str) -> list[str]:
-    """Resolve a branch pattern (exact or glob) to branch names."""
-    all_branches = _get_local_branches()
+def _glob_regex(pattern: str) -> re.Pattern[str] | None:
+    """Translate a glob the way Go's filepath.Match reads it: * and ? never
+    match a /, [^...] negates a class, and a backslash escapes. None for a
+    malformed pattern, which matches nothing."""
+    out: list[str] = []
+    i, n = 0, len(pattern)
+    while i < n:
+        c = pattern[i]
+        i += 1
+        if c == "*":
+            out.append("[^/]*")
+        elif c == "?":
+            out.append("[^/]")
+        elif c == "\\":
+            if i >= n:
+                return None
+            out.append(re.escape(pattern[i]))
+            i += 1
+        elif c == "[":
+            negate = i < n and pattern[i] == "^"
+            if negate:
+                i += 1
+            items: list[str] = []
+            while True:
+                if i >= n:
+                    return None
+                if pattern[i] == "]" and items:
+                    i += 1
+                    break
+                lo, i = _class_char(pattern, i)
+                if lo is None:
+                    return None
+                if i < n and pattern[i] == "-":
+                    hi, i = _class_char(pattern, i + 1)
+                    if hi is None or hi < lo:
+                        return None
+                    items.append(f"{re.escape(lo)}-{re.escape(hi)}")
+                else:
+                    items.append(re.escape(lo))
+            out.append(("[^" if negate else "[") + "".join(items) + "]")
+        else:
+            out.append(re.escape(c))
+    return re.compile("".join(out), re.DOTALL)
 
-    # Check for exact match first
-    if pattern in all_branches:
+
+def _class_char(pattern: str, i: int) -> tuple[str | None, int]:
+    if i >= len(pattern) or pattern[i] in "-]":
+        return None, i
+    if pattern[i] == "\\":
+        i += 1
+        if i >= len(pattern):
+            return None, i
+    return pattern[i], i + 1
+
+
+def _match(pattern: str, names: list[str]) -> list[str]:
+    if pattern in names:
         return [pattern]
+    rx = _glob_regex(pattern)
+    if rx is None:
+        return []
+    return [name for name in names if rx.fullmatch(name)]
 
-    # Try glob matching
-    matches = fnmatch.filter(all_branches, pattern)
 
-    # Also check remote branches if no local matches
+def _resolve_branches(pattern: str) -> list[str]:
+    """Resolve a branch name or glob pattern to branch names: local branches
+    first, branches that exist only on origin when nothing local matches."""
+    matches = _match(pattern, _get_local_branches())
     if not matches:
         try:
-            remote_output = run_git(["branch", "-r", "--format=%(refname:short)"])
+            remote_output = run_git(["for-each-ref", "--format=%(refname)", "refs/remotes/origin/"])
+            prefix = "refs/remotes/origin/"
             remote_branches = [
-                b.strip().replace("origin/", "", 1)
-                for b in remote_output.splitlines()
-                if b.strip() and "HEAD" not in b
+                ref[len(prefix):]
+                for ref in remote_output.splitlines()
+                if ref.startswith(prefix) and ref != prefix + "HEAD"
             ]
-            matches = fnmatch.filter(remote_branches, pattern)
+            matches = _match(pattern, remote_branches)
         except GitError:
             pass
 
@@ -101,7 +164,7 @@ def _resolve_branches(pattern: str) -> list[str]:
 
 
 def nuke(
-    pattern: str = typer.Argument(..., help="Branch name or glob pattern to delete."),
+    pattern: Optional[str] = typer.Argument(None, help="Branch name or glob pattern to delete."),
     local: bool = typer.Option(False, "--local", help="Only delete local branch."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be deleted."),
     yes: bool = typer.Option(False, "-y", "--yes", help="Skip confirmation."),
@@ -119,6 +182,10 @@ def nuke(
         _nuke_orphans(dry_run, yes)
         return
 
+    if not pattern:
+        print_error("Branch name or pattern required. Usage: gx nuke <branch>")
+        raise typer.Exit(1)
+
     branches = _resolve_branches(pattern)
     if not branches:
         print_error(f"No branches matching '{pattern}' found.")
@@ -130,6 +197,7 @@ def nuke(
         current = ""
 
     head_branch = get_head_branch()
+    trunk = get_configured_trunk()
 
     # Safety checks
     for branch in branches:
@@ -138,6 +206,11 @@ def nuke(
             raise typer.Exit(1)
         if branch == head_branch:
             print_error(f"Cannot nuke '{head_branch}': it's the HEAD branch. This is blocked for safety.")
+            raise typer.Exit(1)
+        if branch == trunk:
+            print_error(
+                f"Cannot nuke '{branch}': it's the stack's trunk (gx init --trunk). This is blocked for safety."
+            )
             raise typer.Exit(1)
 
     # Gather info
@@ -167,26 +240,39 @@ def nuke(
     # Show what will be deleted
     for info in infos:
         console.print()
-        console.print(f"[bold]Branch: {info['name']}[/bold]")
+        console.print(f"[bold]Branch: {escape(info['name'])}[/bold]")
         console.print()
 
         if info["local"]:
             date = time_ago(info.get("last_commit_date", "")) if info.get("last_commit_date") else ""
             msg = info.get("last_commit_msg", "")
             detail = f'(last commit: {date}, "{msg}")' if date else ""
-            console.print(f"  [red]\u2717[/red] Local branch          {detail}")
+            console.print(f"  [red]\u2717[/red] Local branch          {escape(detail)}")
         if not local:
             if info["remote"]:
-                console.print(f"  [red]\u2717[/red] Remote tracking ref   (origin/{info['name']})")
+                console.print(f"  [red]\u2717[/red] Remote tracking ref   (origin/{escape(info['name'])})")
                 console.print("  [red]\u2717[/red] Remote branch         (origin)")
             elif info.get("remote"):
                 console.print("  - Remote              (not found)")
 
         if not info["merged"]:
             console.print()
-            console.print(f"  This branch is [bold red]NOT[/bold red] merged into {head_branch}.")
+            console.print(f"  This branch is [bold red]NOT[/bold red] merged into {escape(head_branch)}.")
             if info.get("unmerged_commits", 0) > 0:
                 print_warning(f"You may lose {info['unmerged_commits']} commits.")
+
+    # Warn about stack children before asking, so the answer can take them into account.
+    from gx.utils.stack import get_children, get_parent, remove_branch
+
+    for info in infos:
+        children = get_children(info["name"])
+        if children:
+            child_list = ", ".join(sorted(children))
+            new_parent = get_parent(info["name"]) or head_branch
+            print_warning(
+                f"{info['name']} has {len(children)} dependent branch(es) "
+                f"in your stack ({child_list}). They will be re-parented onto {new_parent}."
+            )
 
     has_unmerged = any(not i["merged"] for i in infos)
 
@@ -195,49 +281,42 @@ def nuke(
             print_info("Cancelled.")
             raise typer.Exit(0)
 
-    # Warn about stack children
-    try:
-        from gx.utils.stack import get_children
-        for info in infos:
-            children = get_children(info["name"])
-            if children:
-                child_list = ", ".join(children)
-                print_warning(
-                    f"{info['name']} has {len(children)} dependent branch(es) "
-                    f"in your stack ({child_list}). They will become orphaned."
-                )
-    except ImportError:
-        pass
-
     # Delete
-    for info in infos:
-        name = info["name"]
+    failed = False
+    by_name = {info["name"]: info for info in infos}
+    for name in parents_first(load_stack_config(), list(by_name)):
+        info = by_name[name]
         if info["local"]:
             try:
                 flag = "-d" if info["merged"] else "-D"
-                run_git(["branch", flag, name])
+                run_git(["branch", flag, "--", name])
                 print_success(f"Deleted local branch {name}")
             except GitError as e:
+                # Keep the remote copy and the stack entry: the branch still exists.
                 print_error(f"Failed to delete local branch {name}: {e}")
+                failed = True
+                continue
 
         if not local and info["remote"]:
+            # A successful push --delete also removes the tracking ref. Only drop
+            # the tracking ref by hand when the remote branch is already gone, so
+            # a failed push (offline, no permission) leaves it in place.
             try:
-                run_git(["branch", "-dr", f"origin/{name}"], check=False)
-                print_success(f"Deleted remote tracking ref origin/{name}")
-            except GitError:
-                pass
-            try:
-                run_git(["push", "origin", "--delete", name])
+                run_git(["push", "origin", "--delete", f"refs/heads/{name}"])
                 print_success(f"Deleted remote branch origin/{name}")
             except GitError as e:
-                print_error(f"Failed to delete remote branch {name}: {e}")
+                if "remote ref does not exist" in str(e):
+                    run_git(["branch", "-dr", "--", f"origin/{name}"], check=False)
+                    print_success(f"Deleted stale remote tracking ref origin/{name}")
+                else:
+                    print_error(f"Failed to delete remote branch {name}: {e}")
+                    failed = True
 
         # Clean up stack config
-        try:
-            from gx.utils.stack import remove_branch
-            remove_branch(name)
-        except ImportError:
-            pass
+        remove_branch(name)
+
+    if failed:
+        raise typer.Exit(1)
 
 
 def _nuke_orphans(dry_run: bool, yes: bool) -> None:
@@ -252,7 +331,7 @@ def _nuke_orphans(dry_run: bool, yes: bool) -> None:
     console.print()
     console.print("[bold]Orphaned branches:[/bold]")
     for orphan in stack.orphans:
-        console.print(f"  {orphan.name}")
+        console.print(f"  {orphan.name}", markup=False)
     console.print()
 
     if dry_run:
@@ -264,14 +343,17 @@ def _nuke_orphans(dry_run: bool, yes: bool) -> None:
             print_info("Cancelled.")
             return
 
+    from gx.utils.stack import remove_branch
+
+    failed = False
     for orphan in stack.orphans:
         try:
-            run_git(["branch", "-D", orphan.name])
-            print_success(f"Deleted {orphan.name}")
-            try:
-                from gx.utils.stack import remove_branch
-                remove_branch(orphan.name)
-            except ImportError:
-                pass
+            run_git(["branch", "-D", "--", orphan.name])
         except GitError as e:
             print_error(f"Failed to delete {orphan.name}: {e}")
+            failed = True
+            continue
+        print_success(f"Deleted {orphan.name}")
+        remove_branch(orphan.name)
+    if failed:
+        raise typer.Exit(1)

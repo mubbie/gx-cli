@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from rich.markup import escape
+
 from gx.utils.display import console
 from gx.utils.stack import BranchNode, BranchStack
 
@@ -57,13 +59,13 @@ def _render_node(node: BranchNode, prefix: str, is_last: bool) -> None:
 
     # Color the branch name
     if node.is_head:
-        name_str = f"[green bold]{node.name}[/green bold]"
+        name_str = f"[green bold]{escape(node.name)}[/green bold]"
     elif node.is_merged:
-        name_str = f"[dim]{node.name}[/dim]"
+        name_str = f"[dim]{escape(node.name)}[/dim]"
     elif node.is_orphan:
-        name_str = f"[yellow]{node.name}[/yellow]"
+        name_str = f"[yellow]{escape(node.name)}[/yellow]"
     else:
-        name_str = f"[blue]{node.name}[/blue]"
+        name_str = f"[blue]{escape(node.name)}[/blue]"
 
     console.print(f"{prefix}{connector}{name_str}{spacer}{indicator_str}")
 

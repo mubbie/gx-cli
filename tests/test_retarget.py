@@ -91,8 +91,25 @@ def test_retarget_not_git_repo(tmp_path):
     assert result.exit_code != 0
 
 
-def test_retarget_no_target(stacked_repo):
+def test_retarget_no_arguments(stacked_repo):
     os.chdir(stacked_repo)
-    result = runner.invoke(app, ["retarget", "feature/b"])
+    result = runner.invoke(app, ["retarget"])
     assert result.exit_code != 0
-    assert "required" in result.output.lower() or "Missing" in result.output
+    assert "required" in result.output.lower()
+
+
+def test_retarget_one_argument_moves_the_current_branch(stacked_repo):
+    """`gx retarget <target>` retargets the current branch, like the Go CLI."""
+    os.chdir(stacked_repo)
+    run_git(["checkout", "-q", "feature/b"], stacked_repo)
+    result = runner.invoke(app, ["retarget", "main", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert "Retargeting feature/b onto main" in result.output
+
+
+def test_retarget_refuses_a_tag_as_target(stacked_repo):
+    os.chdir(stacked_repo)
+    run_git(["tag", "v1", "main"], stacked_repo)
+    result = runner.invoke(app, ["retarget", "feature/b", "v1"], input="y\n")
+    assert result.exit_code == 1
+    assert "does not exist" in result.output

@@ -61,13 +61,19 @@ func runDrift(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	mb, err := git.MergeBase("HEAD", target)
+	if !git.RefExists(target) {
+		ui.PrintError(fmt.Sprintf("Branch '%s' does not exist.", target))
+		return nil
+	}
+
+	ref := git.BranchRef(target)
+	mb, err := git.MergeBase("HEAD", ref)
 	if err != nil {
 		ui.PrintError(fmt.Sprintf("No common ancestor between %s and %s.", current, target))
 		return nil
 	}
 
-	ahead, behind := git.AheadBehind("HEAD", target)
+	ahead, behind := git.AheadBehind("HEAD", ref)
 
 	fmt.Println()
 	if ahead == 0 && behind == 0 {
@@ -95,7 +101,7 @@ func runDrift(cmd *cobra.Command, args []string) error {
 
 	if behind > 0 {
 		fmt.Printf("%s\n", ui.BoldStyle.Render(fmt.Sprintf("Commits on %s (not on your branch):", target)))
-		showCommits(mb, target, maxCommits)
+		showCommits(mb, ref, maxCommits)
 		if !full && behind > 20 {
 			fmt.Printf("  (and %d more, use --full to see all)\n", behind-20)
 		}

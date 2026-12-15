@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import typer
+from rich.markup import escape
 
 from gx.utils.display import (
     confirm_action,
@@ -106,7 +107,7 @@ def _display_stashes(stashes: list[StashEntry], filter_text: str = "") -> None:
 
     if not filtered:
         if filter_text:
-            console.print(f"  No stashes matching '{filter_text}'")
+            console.print(f"  No stashes matching '{filter_text}'", markup=False)
         else:
             console.print("  No stashes.")
         return
@@ -114,9 +115,9 @@ def _display_stashes(stashes: list[StashEntry], filter_text: str = "") -> None:
     for s in filtered:
         branch_str = f" [{s.branch}]" if s.branch else ""
         stats_str = f"  ({s.file_stats})" if s.file_stats else ""
-        console.print(
-            f"  [bold]{s.index}[/bold]  {s.relative_time:<15} {s.message}{branch_str}{stats_str}"
-        )
+        # The message and branch name are the user's text, not markup.
+        line = escape(f"{s.relative_time:<15} {s.message}{branch_str}{stats_str}")
+        console.print(f"  [bold]{s.index}[/bold]  {line}")
 
 
 def _run_inline_picker(stashes: list[StashEntry]) -> None:
@@ -225,14 +226,14 @@ def _do_pop(stash_id: str) -> None:
                 if conflicts:
                     console.print("  Conflicting files:")
                     for f in conflicts.splitlines():
-                        console.print(f"    {f}")
+                        console.print(f"    {f}", markup=False)
                     console.print()
             except GitError:
                 pass
             console.print("  To resolve:")
             console.print("    1. Fix the conflicts in the listed files")
             console.print("    2. Run: git add <resolved-files>")
-            console.print(f"    3. Drop the stash manually: git stash drop {stash_id}")
+            console.print(f"    3. Drop the stash manually: git stash drop {stash_id}", markup=False)
         else:
             print_error(f"Failed to pop {stash_id}: {e}")
 
@@ -251,7 +252,7 @@ def _do_apply(stash_id: str) -> None:
                 if conflicts:
                     console.print("  Conflicting files:")
                     for f in conflicts.splitlines():
-                        console.print(f"    {f}")
+                        console.print(f"    {f}", markup=False)
             except GitError:
                 pass
         else:
@@ -360,7 +361,7 @@ def clear(
 
     console.print(f"\nThis will permanently delete ALL {len(stashes)} stashes:\n")
     for s in stashes:
-        console.print(f"  {s.stash_id}  {s.relative_time:<15} {s.message}")
+        console.print(f"  {s.stash_id}  {s.relative_time:<15} {s.message}", markup=False)
     console.print()
 
     if dry_run:

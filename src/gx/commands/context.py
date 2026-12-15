@@ -5,16 +5,20 @@ from __future__ import annotations
 import os
 
 import typer
+from rich.markup import escape
 
 from gx.utils.display import console, print_error, print_warning
 from gx.utils.git import (
     GitError,
+    branch_ref,
     ensure_git_repo,
     get_current_branch,
     get_git_dir,
     get_head_branch,
     get_last_commit,
     get_stash_count,
+    get_upstream_ref,
+    local_branch_exists,
     run_git,
     time_ago,
 )
@@ -43,45 +47,43 @@ def context() -> None:
         branch = None
 
     if branch:
-        console.print(f"[bold]Branch:[/bold]       {branch}")
+        console.print(f"[bold]Branch:[/bold]       {escape(branch)}")
 
         # Tracking info
         try:
-            tracking = run_git(
-                ["rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}"],
-                check=False,
-            )
-            if tracking:
+            upstream, tracking = get_upstream_ref(branch)
+            if upstream:
                 # Check ahead/behind tracking branch
                 try:
                     ab = run_git(
-                        ["rev-list", "--left-right", "--count", f"{branch}...{tracking}"]
+                        ["rev-list", "--left-right", "--count", f"refs/heads/{branch}...{upstream}"]
                     )
                     ahead, behind = ab.split()
                     if ahead == "0" and behind == "0":
-                        console.print(f"[bold]Tracking:[/bold]     {tracking} (up to date)")
+                        console.print(f"[bold]Tracking:[/bold]     {escape(tracking)} (up to date)")
                     else:
                         parts = []
                         if int(ahead) > 0:
                             parts.append(f"{ahead} ahead")
                         if int(behind) > 0:
                             parts.append(f"{behind} behind")
-                        console.print(f"[bold]Tracking:[/bold]     {tracking} ({', '.join(parts)})")
+                        console.print(f"[bold]Tracking:[/bold]     {escape(tracking)} ({', '.join(parts)})")
                 except GitError:
-                    console.print(f"[bold]Tracking:[/bold]     {tracking}")
+                    console.print(f"[bold]Tracking:[/bold]     {escape(tracking)}")
         except GitError:
             pass
 
         # vs HEAD branch
+        # The detected trunk falls back to "main", which may not exist.
         head_branch = get_head_branch()
-        if branch != head_branch:
+        if branch != head_branch and local_branch_exists(head_branch):
             try:
                 ab = run_git(
-                    ["rev-list", "--left-right", "--count", f"{branch}...{head_branch}"]
+                    ["rev-list", "--left-right", "--count", f"refs/heads/{branch}...{branch_ref(head_branch)}"]
                 )
                 ahead, behind = ab.split()
                 pad = " " * max(0, 8 - len(head_branch))
-                console.print(f"[bold]vs {head_branch}:[/bold]{pad} {ahead} ahead, {behind} behind")
+                console.print(f"[bold]vs {escape(head_branch)}:[/bold]{pad} {ahead} ahead, {behind} behind")
             except GitError:
                 pass
 
@@ -91,7 +93,7 @@ def context() -> None:
     commit = get_last_commit()
     if commit:
         age = time_ago(commit["date"])
-        console.print(f'[bold]Last commit:[/bold]  {commit["short_hash"]} "{commit["message"]}" ({age})')
+        console.print(f'[bold]Last commit:[/bold]  {commit["short_hash"]} "{escape(commit["message"])}" ({age})')
     else:
         console.print("[bold]Last commit:[/bold]  No commits yet")
 

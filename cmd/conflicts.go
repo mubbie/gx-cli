@@ -46,23 +46,24 @@ func runConflicts(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	if !git.BranchExists(target) {
+	if !git.RefExists(target) {
 		ui.PrintError(fmt.Sprintf("Branch '%s' does not exist.", target))
 		return nil
 	}
 
+	ref := git.BranchRef(target)
 	fmt.Println()
 	fmt.Printf("Checking %s against %s...\n\n", ui.BoldStyle.Render(current), ui.BoldStyle.Render(target))
 
 	sp := ui.StartSpinner("Checking for conflicts...")
 
 	// Try new-style merge-tree (Git >= 2.38), fall back to old 3-arg form
-	out, err := git.Run("merge-tree", "--write-tree", "HEAD", target)
+	out, err := git.Run("merge-tree", "--write-tree", "HEAD", ref)
 	if err != nil {
 		// --write-tree not supported; try old 3-arg form: git merge-tree <merge-base> HEAD <target>
-		mb, mbErr := git.MergeBase("HEAD", target)
+		mb, mbErr := git.MergeBase("HEAD", ref)
 		if mbErr == nil && mb != "" {
-			out, err = git.Run("merge-tree", mb, "HEAD", target)
+			out, err = git.Run("merge-tree", mb, "HEAD", ref)
 		}
 	}
 
@@ -91,9 +92,9 @@ func runConflicts(cmd *cobra.Command, args []string) error {
 	}
 
 	// Count total files
-	mb, _ := git.MergeBase("HEAD", target)
+	mb, _ := git.MergeBase("HEAD", ref)
 	if mb != "" {
-		stat := git.RunUnchecked("diff", "--stat", mb+".."+target)
+		stat := git.RunUnchecked("diff", "--stat", mb+".."+ref)
 		total := 0
 		for _, line := range strings.Split(stat, "\n") {
 			if strings.Contains(line, "|") {
@@ -112,7 +113,7 @@ func runConflicts(cmd *cobra.Command, args []string) error {
 		sp.Stop()
 		ui.PrintSuccess("No conflicts. Clean merge.")
 		if mb != "" {
-			stat := git.RunUnchecked("diff", "--stat", mb+".."+target)
+			stat := git.RunUnchecked("diff", "--stat", mb+".."+ref)
 			if stat != "" {
 				lines := strings.Split(stat, "\n")
 				if len(lines) > 0 {
@@ -127,7 +128,7 @@ func runConflicts(cmd *cobra.Command, args []string) error {
 	for _, f := range conflicts {
 		// Try to get authors
 		ourAuthor := git.RunUnchecked("log", "-1", "--format=%an", "--", f)
-		theirAuthor := git.RunUnchecked("log", "-1", "--format=%an", target, "--", f)
+		theirAuthor := git.RunUnchecked("log", "-1", "--format=%an", ref, "--", f)
 		authors := ""
 		if ourAuthor != "" && theirAuthor != "" && ourAuthor != theirAuthor {
 			authors = fmt.Sprintf("     (%s + %s)", ourAuthor, theirAuthor)

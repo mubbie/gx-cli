@@ -38,9 +38,9 @@ func runContext(cmd *cobra.Command, args []string) error {
 		fmt.Printf("%s  %s\n", ui.LabelStyle.Render("Branch:"), ui.BranchStyle.Render(branch))
 
 		// Tracking
-		tracking := git.RunUnchecked("rev-parse", "--abbrev-ref", branch+"@{upstream}")
-		if tracking != "" {
-			ahead, behind := git.AheadBehind(branch, tracking)
+		upstream, tracking := git.UpstreamRef(branch)
+		if upstream != "" {
+			ahead, behind := git.AheadBehind("refs/heads/"+branch, upstream)
 			if ahead == 0 && behind == 0 {
 				fmt.Printf("%s  %s %s\n", ui.LabelStyle.Render("Tracking:"), tracking, ui.DimStyle.Render("(up to date)"))
 			} else {
@@ -59,9 +59,10 @@ func runContext(cmd *cobra.Command, args []string) error {
 		}
 
 		// vs HEAD branch
+		// The detected trunk falls back to "main", which may not exist.
 		headBranch := git.HeadBranch()
-		if branch != headBranch {
-			ahead, behind := git.AheadBehind(branch, headBranch)
+		if branch != headBranch && git.LocalBranchExists(headBranch) {
+			ahead, behind := git.AheadBehind("refs/heads/"+branch, git.BranchRef(headBranch))
 			aheadStr := ui.AddStyle.Render(fmt.Sprintf("%d ahead", ahead))
 			behindStr := ui.DelStyle.Render(fmt.Sprintf("%d behind", behind))
 			fmt.Printf("%s  %s, %s\n", ui.LabelStyle.Render(fmt.Sprintf("vs %s:", headBranch)), aheadStr, behindStr)
@@ -141,4 +142,3 @@ func runContext(cmd *cobra.Command, args []string) error {
 	fmt.Println()
 	return nil
 }
-

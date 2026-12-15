@@ -215,3 +215,49 @@ def test_cycle_detection(stacked_repo):
     # Should not hang: cycle guard breaks the loop
     chain = get_stack_chain("feature/a")
     assert len(chain) <= 3  # At most a, b, a would be caught
+
+
+def test_removing_an_unlanded_parent_keeps_its_commits_in_children():
+    from gx.utils.stack import _remove_from_config
+
+    config = {
+        "branches": {
+            "A": {"parent": "main", "parent_head": "main0"},
+            "B": {"parent": "A", "parent_head": "atip"},
+        },
+        "metadata": {"main_branch": "main"},
+    }
+    _remove_from_config(config, "A", landed=lambda parent, sha: False)
+    assert config["branches"] == {"B": {"parent": "main", "parent_head": "main0"}}
+
+    config["branches"] = {
+        "A": {"parent": "main", "parent_head": "main0"},
+        "B": {"parent": "A", "parent_head": "atip"},
+    }
+    _remove_from_config(config, "A", landed=lambda parent, sha: True)
+    assert config["branches"] == {"B": {"parent": "main", "parent_head": "atip", "landed_parent": "A"}}
+
+    # B is deleted without having landed: C goes back to where B started, so
+    # what B still had of A is now C's to leave out.
+    config["branches"]["C"] = {"parent": "B", "parent_head": "btip"}
+    _remove_from_config(config, "B", landed=lambda parent, sha: False)
+    assert config["branches"] == {"C": {"parent": "main", "parent_head": "atip", "landed_parent": "A"}}
+
+
+def test_cycle_from():
+    from gx.utils.stack import cycle_from
+
+    config = {"branches": {"A": {"parent": "B"}, "B": {"parent": "A"}, "C": {"parent": "A"}, "D": {"parent": "main"}}}
+    assert cycle_from(config, "C") == ["A", "B", "A"]
+    assert cycle_from(config, "D") is None
+
+
+def test_topo_sort_keeps_argument_order_for_unrelated_branches():
+    # Sorting by name put "main" after the feature branches, so gx sync
+    # rebased main onto a feature branch.
+    from gx.utils.stack import topo_sort
+
+    config = {"branches": {"B": {"parent": "A", "parent_head": ""}}, "metadata": {}}
+    assert topo_sort(["main", "feature-a", "feature-b"], config) == ["main", "feature-a", "feature-b"]
+    assert topo_sort(["main", "B", "A"], config) == ["main", "A", "B"]
+    assert topo_sort(["zeta", "B", "alpha", "A"], config) == ["zeta", "alpha", "A", "B"]

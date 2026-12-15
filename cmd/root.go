@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/mubbie/gx-cli/internal/ui"
 	"github.com/spf13/cobra"
 )
 
@@ -84,7 +85,7 @@ To load completions:
 
 // Execute runs the root command.
 func Execute() {
-	if err := rootCmd.Execute(); err != nil {
+	if err := rootCmd.Execute(); err != nil || ui.ErrorPrinted() {
 		os.Exit(1)
 	}
 }

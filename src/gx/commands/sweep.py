@@ -9,6 +9,7 @@ from gx.utils.display import (
     console,
     print_error,
     print_success,
+    print_warning,
 )
 from gx.utils.git import (
     GitError,
@@ -19,6 +20,35 @@ from gx.utils.git import (
     run_git,
     time_ago,
 )
+from gx.utils.stack import get_configured_trunk
+
+
+def _branch_dates() -> dict[str, str]:
+    """Last author date of every local branch, from one for-each-ref call."""
+    output = run_git(["for-each-ref", "--format=%(refname)%09%(authordate:iso-strict)", "refs/heads/"], check=False)
+    dates: dict[str, str] = {}
+    for line in output.splitlines():
+        ref, _, date = line.partition("\t")
+        if ref.startswith("refs/heads/"):
+            dates[ref[len("refs/heads/"):]] = time_ago(date) if date else "unknown"
+    return dates
+
+
+def _kept_branches(head_branch: str) -> set[str]:
+    """Branches sweep never offers to delete.
+
+    The head branch, the configured trunk (which can look merged into the head
+    branch) and the checked-out branch.
+    """
+    keep = {head_branch}
+    trunk = get_configured_trunk()
+    if trunk:
+        keep.add(trunk)
+    try:
+        keep.add(get_current_branch())
+    except GitError:
+        pass
+    return keep
 
 
 def _get_merged_branches(head_branch: str) -> list[dict]:
@@ -27,47 +57,31 @@ def _get_merged_branches(head_branch: str) -> list[dict]:
     if not merged:
         return []
 
-    current = ""
-    try:
-        current = get_current_branch()
-    except GitError:
-        pass
-
-    branches = []
-    for name in merged:
-        if name == head_branch or name == current:
-            continue
-        # Get merge date
-        try:
-            date_out = run_git(["log", "-1", "--format=%aI", name], check=False)
-            date_str = time_ago(date_out) if date_out else "unknown"
-        except GitError:
-            date_str = "unknown"
-        branches.append({"name": name, "date": date_str})
-    return branches
+    keep = _kept_branches(head_branch)
+    dates = _branch_dates()
+    return [
+        {"name": name, "date": dates.get(name, "unknown")}
+        for name in merged
+        if name not in keep
+    ]
 
 
 def _get_squash_merged_branches(head_branch: str, already_merged: set[str]) -> list[dict]:
     """Detect branches that were squash-merged using git cherry."""
-    output = run_git(["branch", "--format=%(refname:short)"], check=False)
+    output = run_git(["for-each-ref", "--format=%(refname)", "refs/heads/"], check=False)
     if not output:
         return []
 
-    current = ""
-    try:
-        current = get_current_branch()
-    except GitError:
-        pass
-
+    keep = _kept_branches(head_branch)
     candidates = []
     for line in output.splitlines():
-        name = line.strip()
-        if not name or name == head_branch or name == current or name in already_merged:
+        name = line.strip()[len("refs/heads/"):]
+        if not name or name in keep or name in already_merged:
             continue
 
         # Use git cherry to check if all commits have equivalents on head
         try:
-            cherry_output = run_git(["cherry", head_branch, name], check=False)
+            cherry_output = run_git(["cherry", f"refs/heads/{head_branch}", f"refs/heads/{name}"], check=False)
         except GitError:
             continue
 
@@ -77,13 +91,12 @@ def _get_squash_merged_branches(head_branch: str, already_merged: set[str]) -> l
         # If all lines start with "-", all patches are present on head_branch
         lines = cherry_output.splitlines()
         if lines and all(line.strip().startswith("-") for line in lines):
-            try:
-                date_out = run_git(["log", "-1", "--format=%aI", name], check=False)
-                date_str = time_ago(date_out) if date_out else "unknown"
-            except GitError:
-                date_str = "unknown"
-            candidates.append({"name": name, "date": date_str})
+            candidates.append({"name": name})
 
+    if candidates:
+        dates = _branch_dates()
+        for c in candidates:
+            c["date"] = dates.get(c["name"], "unknown")
     return candidates
 
 
@@ -141,19 +154,21 @@ def sweep(
     if merged:
         console.print("[bold]Merged branches (safe to delete):[/bold]")
         for b in merged:
-            console.print(f"  {b['name']:<30} merged {b['date']}")
+            console.print(f"  {b['name']:<30} merged {b['date']}", markup=False)
         console.print()
 
     if squash_merged:
         console.print("[bold]Likely squash-merged branches:[/bold]")
         for b in squash_merged:
-            console.print(f"  {b['name']:<30} last commit {b['date']} (all patches found on {head_branch})")
+            console.print(
+                f"  {b['name']:<30} last commit {b['date']} (all patches found on {head_branch})", markup=False,
+            )
         console.print()
 
     if stale_refs:
         console.print("[bold]Stale remote tracking refs:[/bold]")
         for ref in stale_refs:
-            console.print(f"  {ref}")
+            console.print(f"  {ref}", markup=False)
         console.print()
 
     total_branches = len(merged) + len(squash_merged)
@@ -168,23 +183,26 @@ def sweep(
         return
 
     # Confirm and delete
+    failed = False
     if merged:
         if yes or confirm_action("Delete merged branches?"):
             for b in merged:
                 try:
-                    run_git(["branch", "-d", b["name"]])
+                    run_git(["branch", "-d", "--", b["name"]])
                     print_success(f"Deleted {b['name']}")
                 except GitError as e:
                     print_error(f"Failed to delete {b['name']}: {e}")
+                    failed = True
 
     if squash_merged:
         if yes or confirm_action("Delete likely squash-merged branches?"):
             for b in squash_merged:
                 try:
-                    run_git(["branch", "-D", b["name"]])
+                    run_git(["branch", "-D", "--", b["name"]])
                     print_success(f"Deleted {b['name']}")
                 except GitError as e:
                     print_error(f"Failed to delete {b['name']}: {e}")
+                    failed = True
 
     if stale_refs:
         if yes or confirm_action("Prune stale remote tracking refs?"):
@@ -193,6 +211,7 @@ def sweep(
                 print_success(f"Pruned {len(stale_refs)} stale remote tracking refs")
             except GitError as e:
                 print_error(f"Failed to prune: {e}")
+                failed = True
 
     # Clean up stack config for deleted branches
     try:
@@ -202,4 +221,7 @@ def sweep(
         pass
 
     console.print()
+    if failed:
+        print_warning("Cleanup finished with errors.")
+        raise typer.Exit(1)
     print_success("Cleanup complete.")

@@ -144,11 +144,9 @@ func recapAll(since string, days, limit int, repoName string) error {
 		if author == currentUser {
 			display = "You"
 		}
-		displayStyled := ui.BoldStyle.Render(display)
+		displayStyled := ui.AuthorStyle.Bold(true).Render(display)
 		if display == "You" {
 			displayStyled = ui.SuccessStyle.Bold(true).Render(display)
-		} else {
-			displayStyled = ui.AuthorStyle.Bold(true).Render(display)
 		}
 		fmt.Printf("  %s (%d commit%s):\n", displayStyled, len(commits), ui.Plural(len(commits)))
 		for _, c := range commits {

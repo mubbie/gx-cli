@@ -7,11 +7,11 @@ import typer
 from gx.utils.display import print_error, print_info, print_success, print_warning
 from gx.utils.git import (
     GitError,
+    checkout_branch,
     ensure_git_repo,
     get_current_branch,
     get_head_branch,
     is_clean_working_tree,
-    run_git,
 )
 from gx.utils.stack import (
     get_children_config,
@@ -53,7 +53,7 @@ def up() -> None:
         print_warning("You have uncommitted changes. They may conflict with the target branch.")
 
     try:
-        run_git(["checkout", target])
+        checkout_branch(target)
         print_success(f"Moved up: {current} -> {target}")
     except GitError as e:
         print_error(f"Failed to switch: {e}")
@@ -84,7 +84,7 @@ def down() -> None:
         print_warning("You have uncommitted changes. They may conflict with the target branch.")
 
     try:
-        run_git(["checkout", parent])
+        checkout_branch(parent)
     except GitError as e:
         print_error(f"Failed to switch: {e}")
         raise typer.Exit(1)
@@ -138,7 +138,7 @@ def top() -> None:
         print_warning("You have uncommitted changes. They may conflict with the target branch.")
 
     try:
-        run_git(["checkout", target])
+        checkout_branch(target)
         print_success(f"Jumped to top: {current} -> {target}")
     except GitError as e:
         print_error(f"Failed to switch: {e}")
@@ -173,7 +173,7 @@ def bottom() -> None:
             if not is_clean_working_tree():
                 print_warning("You have uncommitted changes.")
             try:
-                run_git(["checkout", children[0]])
+                checkout_branch(children[0])
                 print_success(f"Jumped to bottom: {current} -> {children[0]}")
             except GitError as e:
                 print_error(f"Failed to switch: {e}")
@@ -207,7 +207,7 @@ def bottom() -> None:
         print_warning("You have uncommitted changes. They may conflict with the target branch.")
 
     try:
-        run_git(["checkout", target])
+        checkout_branch(target)
         print_success(f"Jumped to bottom: {current} -> {target}")
     except GitError as e:
         print_error(f"Failed to switch: {e}")

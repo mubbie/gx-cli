@@ -6,6 +6,7 @@ import os
 from typing import List, Optional
 
 import typer
+from rich.markup import escape
 
 from gx.utils.display import (
     confirm_action,
@@ -66,7 +67,7 @@ def oops(
     if message is None and not add:
         # Amend with editor
         console.print()
-        console.print(f'[bold]Last commit:[/bold] "{commit["message"]}" ({commit["short_hash"]})')
+        console.print(f'[bold]Last commit:[/bold] "{escape(commit["message"])}" ({commit["short_hash"]})')
         console.print()
 
         if dry_run:
@@ -88,7 +89,7 @@ def oops(
 
     # Show what will happen
     console.print()
-    console.print(f'[bold]Last commit:[/bold] "{commit["message"]}" ({commit["short_hash"]})')
+    console.print(f'[bold]Last commit:[/bold] "{escape(commit["message"])}" ({commit["short_hash"]})')
     console.print()
 
     actions = []
@@ -104,9 +105,9 @@ def oops(
                 dry_actions.append("Would add all unstaged changes to last commit")
             else:
                 # Check if file has changes
-                diff = run_git(["diff", "--name-only", filepath], check=False)
-                staged = run_git(["diff", "--cached", "--name-only", filepath], check=False)
-                status = run_git(["status", "--porcelain", filepath], check=False)
+                diff = run_git(["diff", "--name-only", "--", filepath], check=False)
+                staged = run_git(["diff", "--cached", "--name-only", "--", filepath], check=False)
+                status = run_git(["status", "--porcelain", "--", filepath], check=False)
                 if not diff and not staged and not status:
                     print_info(f"No changes in {filepath}, skipping.")
                     continue
@@ -120,18 +121,18 @@ def oops(
 
         console.print("  [bold]Adding to last commit:[/bold]")
         for a in actions:
-            console.print(f"    {a}")
+            console.print(f"    {a}", markup=False)
         console.print()
 
     if message:
         console.print("  [bold]Amending message:[/bold]")
-        console.print(f'    Before: "{commit["message"]}"')
-        console.print(f'    After:  "{message}"')
+        console.print(f'    Before: "{commit["message"]}"', markup=False)
+        console.print(f'    After:  "{message}"', markup=False)
         console.print()
         dry_actions.append(f'Would change message from "{commit["message"]}" to "{message}"')
 
     if not message and add:
-        console.print(f'  Commit message stays: "{commit["message"]}"')
+        console.print(f'  Commit message stays: "{commit["message"]}"', markup=False)
         console.print()
 
     if dry_run:
@@ -146,7 +147,7 @@ def oops(
     try:
         if add:
             for filepath in add:
-                run_git(["add", filepath])
+                run_git(["add", "--", filepath])
 
         amend_args = ["commit", "--amend"]
         if message:
