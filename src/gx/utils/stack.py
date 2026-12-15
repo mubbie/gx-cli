@@ -175,6 +175,18 @@ def get_parent_head_config(config: dict, branch: str) -> str | None:
     return str(head) if head else None
 
 
+def get_landed_parent(branch: str) -> str:
+    """The deleted parent whose commits the branch may still carry, or "".
+
+    landed_parent is set when gx moved the branch to its parent because the old
+    parent, named here, was deleted after landing there. The branch may still
+    carry that parent's commits, up to parent_head; retarget leaves them out.
+    Syncing or retargeting the branch clears it.
+    """
+    entry = _get_branches(load_stack_config()).get(branch) or {}
+    return str(entry.get("landed_parent") or "")
+
+
 def get_children(branch: str) -> list[str]:
     """Return all branches that have this branch as their parent."""
     return get_children_config(load_stack_config(), branch)
@@ -190,8 +202,10 @@ def get_children_config(config: dict, branch: str) -> list[str]:
 
 def get_stack_chain(branch: str) -> list[str]:
     """Walk up from branch to root, return the full chain ordered root-first."""
-    config = load_stack_config()
-    branches = config["branches"]
+    return _chain(load_stack_config()["branches"], branch)
+
+
+def _chain(branches: dict, branch: str) -> list[str]:
     chain = [branch]
     visited: set[str] = {branch}
     current = branch
@@ -266,27 +280,36 @@ def topo_sort(branches_list: list[str], config: dict | None = None) -> list[str]
 
 
 def _landed_in(branch: str, sha: str) -> bool:
-    """True if the commits up to sha are in branch. Unknown counts as not landed."""
+    """True if the commits up to sha are in branch or in origin/<branch>.
+
+    The remote has them first when a PR was merged and the local branch isn't
+    updated yet. Unknown counts as not landed.
+    """
     from gx.utils.git import integrated
 
-    tip = run_git(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], check=False)
-    return bool(tip) and integrated(tip, sha)
+    for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+        tip = run_git(["rev-parse", "--verify", "-q", ref], check=False)
+        if tip and integrated(tip, sha):
+            return True
+    return False
 
 
 def _remove_from_config(config: dict, branch: str, landed: Callable[[str, str], bool] | None = None) -> None:
     """Drop branch from config and move its children onto its parent.
 
     A child's parent_head marks where the child's own commits start, and
-    sync and retarget drop everything before it. It still points at the
-    removed branch, which is right when that branch's work has landed in the
-    new parent; otherwise it is moved back to where the removed branch
-    started, so the child keeps those commits instead of losing them.
+    retarget leaves out everything before it. It still points at the removed
+    branch, which is right when that branch's work has landed in the new
+    parent: landed_parent then tells retarget there is something to leave out.
+    Otherwise parent_head is moved back to where the removed branch started,
+    so the child keeps those commits instead of losing them.
     landed may be None to skip that check (the child keeps its parent_head).
     """
     branches = config["branches"]
     entry = branches.pop(branch, None)
     new_parent = entry["parent"] if entry else config.get("metadata", {}).get("main_branch", "")
     removed_head = entry.get("parent_head", "") if entry else ""
+    removed_landed = entry.get("landed_parent", "") if entry else ""
     for child in sorted(branches):
         meta = branches[child]
         if meta.get("parent") != branch:
@@ -295,8 +318,15 @@ def _remove_from_config(config: dict, branch: str, landed: Callable[[str, str], 
             del branches[child]
             continue
         meta["parent"] = new_parent
-        if landed is not None and meta.get("parent_head") and not landed(new_parent, meta["parent_head"]):
-            meta["parent_head"] = removed_head
+        if landed is None or not meta.get("parent_head"):
+            continue
+        if landed(new_parent, meta["parent_head"]):
+            meta["landed_parent"] = branch
+            continue
+        meta["parent_head"] = removed_head
+        meta.pop("landed_parent", None)
+        if removed_landed:
+            meta["landed_parent"] = removed_landed
 
 
 def cycle_from(config: dict, branch: str) -> list[str] | None:
@@ -331,7 +361,12 @@ def clean_deleted_branches() -> None:
     config = load_stack_config()
     output = run_git(["for-each-ref", "--format=%(refname)", "refs/heads/"], check=False)
     existing = {ref[len("refs/heads/"):] for ref in output.splitlines() if ref.startswith("refs/heads/")}
-    gone = sorted(b for b in config["branches"] if b not in existing)
+    # Parents first, so a child is always moved onto a branch that exists (or
+    # will be handled next) and the check for landed commits can look at it.
+    gone = sorted(
+        (b for b in config["branches"] if b not in existing),
+        key=lambda b: (len(_chain(config["branches"], b)), b),
+    )
     for branch in gone:
         _remove_from_config(config, branch, _landed_in)
     if gone:

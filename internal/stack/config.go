@@ -18,6 +18,11 @@ type BranchMeta struct {
 	Parent     string `json:"parent"`
 	ParentHead string `json:"parent_head"`
 	PRNumber   *int   `json:"pr_number,omitempty"`
+	// LandedParent is set when gx moved the branch to Parent because its old
+	// parent, named here, was deleted after landing in Parent. The branch may
+	// still carry that parent's commits, up to ParentHead; retarget leaves
+	// them out. Syncing or retargeting the branch clears it.
+	LandedParent string `json:"landed_parent,omitempty"`
 }
 
 // Metadata stores global config info.
@@ -164,6 +169,15 @@ func (c *Config) ParentHeadOf(branch string) string {
 	return ""
 }
 
+// LandedParentOf returns the deleted parent whose commits the branch may
+// still carry (see BranchMeta.LandedParent), or empty string.
+func (c *Config) LandedParentOf(branch string) string {
+	if meta, ok := c.Branches[branch]; ok {
+		return meta.LandedParent
+	}
+	return ""
+}
+
 // ChildrenOf returns all branches that have the given branch as their parent.
 func (c *Config) ChildrenOf(branch string) []string {
 	var result []string
@@ -246,15 +260,6 @@ func Parent(branch string) string {
 	return cfg.ParentOf(branch)
 }
 
-// ParentHead returns the stored parent HEAD SHA, or empty string.
-func ParentHead(branch string) string {
-	cfg, err := Load()
-	if err != nil {
-		return ""
-	}
-	return cfg.ParentHeadOf(branch)
-}
-
 // Children returns all branches that have the given branch as their parent.
 func Children(branch string) []string {
 	cfg, err := Load()
@@ -294,29 +299,34 @@ func RemoveBranch(branch string) error {
 	return cfg.Save()
 }
 
-// landedIn reports whether the commits up to sha are in branch (merged,
-// rebased, cherry-picked or squashed). Unknown counts as not landed.
+// landedIn reports whether the commits up to sha are in branch or in
+// origin/<branch>, which has them first when a PR was merged and the local
+// branch isn't updated yet (merged, rebased, cherry-picked or squashed).
+// Unknown counts as not landed.
 func landedIn(branch, sha string) bool {
-	tip, err := git.Run("rev-parse", "--verify", "-q", "refs/heads/"+branch)
-	if err != nil || tip == "" {
-		return false
+	for _, ref := range []string{"refs/heads/" + branch, "refs/remotes/origin/" + branch} {
+		tip, err := git.Run("rev-parse", "--verify", "-q", ref)
+		if err == nil && tip != "" && git.Integrated(tip, sha) {
+			return true
+		}
 	}
-	return git.Integrated(tip, sha)
+	return false
 }
 
 // removeBranch drops branch from the config and moves its children onto its
 // parent. A child's parent_head marks where the child's own commits start,
-// and sync and retarget drop everything before it. It still points at the
+// and retarget leaves out everything before it. It still points at the
 // removed branch, which is right when that branch's work has landed in the
-// new parent; otherwise it is moved back to where the removed branch
+// new parent: LandedParent then tells retarget there is something to leave
+// out. Otherwise parent_head is moved back to where the removed branch
 // started, so the child keeps those commits instead of losing them.
 // landed may be nil to skip that check (the child keeps its parent_head).
 func (c *Config) removeBranch(branch string, landed func(parent, sha string) bool) {
 	newParent := c.Meta.MainBranch
-	removedHead := ""
+	removedHead, removedLanded := "", ""
 	if meta, ok := c.Branches[branch]; ok {
 		newParent = meta.Parent
-		removedHead = meta.ParentHead
+		removedHead, removedLanded = meta.ParentHead, meta.LandedParent
 	}
 	delete(c.Branches, branch)
 	for _, name := range sortedNames(c.Branches) {
@@ -329,8 +339,13 @@ func (c *Config) removeBranch(branch string, landed func(parent, sha string) boo
 			continue
 		}
 		meta.Parent = newParent
-		if landed != nil && meta.ParentHead != "" && !landed(newParent, meta.ParentHead) {
-			meta.ParentHead = removedHead
+		if landed == nil || meta.ParentHead == "" {
+			continue
+		}
+		if landed(newParent, meta.ParentHead) {
+			meta.LandedParent = branch
+		} else {
+			meta.ParentHead, meta.LandedParent = removedHead, removedLanded
 		}
 	}
 }
@@ -367,7 +382,18 @@ func CleanDeleted() error {
 	if len(gone) == 0 {
 		return nil
 	}
-	sort.Strings(gone)
+	// Parents first, so a child is always moved onto a branch that exists (or
+	// will be handled next) and the check for landed commits can look at it.
+	depth := make(map[string]int, len(gone))
+	for _, name := range gone {
+		depth[name] = len(cfg.StackChainOf(name))
+	}
+	sort.Slice(gone, func(i, j int) bool {
+		if depth[gone[i]] != depth[gone[j]] {
+			return depth[gone[i]] < depth[gone[j]]
+		}
+		return gone[i] < gone[j]
+	})
 	for _, name := range gone {
 		cfg.removeBranch(name, landedIn)
 	}

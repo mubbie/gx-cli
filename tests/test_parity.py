@@ -144,7 +144,7 @@ class Repo:
         if cfg.exists():
             data = json.loads(cfg.read_text())
             snap["stack"] = {
-                k: {"parent": v.get("parent"), "parent_head": v.get("parent_head")}
+                k: {f: v[f] for f in ("parent", "parent_head", "landed_parent") if f in v}
                 for k, v in data.get("branches", {}).items()
             }
         state = gitdir / "gx" / "sync_state.json"
@@ -1429,7 +1429,8 @@ def test_sync_after_nuking_a_squash_merged_parent(tmp_path):
 
     go, py = both(tmp_path, setup, ["nuke", "A", "--yes"], stdin="y\n")
     assert go.code == 0, go.out
-    assert go.snap["stack"]["B"] == {"parent": "main", "parent_head": go.repo.a_tip}  # type: ignore[attr-defined]
+    assert go.snap["stack"]["B"] == {
+        "parent": "main", "parent_head": go.repo.a_tip, "landed_parent": "A"}  # type: ignore[attr-defined]
     go, py = again(go, py, ["sync"], before=lambda r: r.git("checkout", "-q", "B"))
     assert go.code == 0, go.out
     for res in (go, py):
@@ -1437,20 +1438,132 @@ def test_sync_after_nuking_a_squash_merged_parent(tmp_path):
         assert res.repo.subjects("main") == ["A (squashed)", "base"]
 
 
-def test_retarget_after_nuking_a_squash_merged_parent(tmp_path):
-    """B already records main as its parent; retarget must still drop A's commits."""
+def _nuke_a(go: Result, py: Result) -> tuple[Result, Result]:
+    go, py = again(go, py, ["nuke", "A", "--yes"], "y\n", before=lambda r: r.git("checkout", "-q", "main"))
+    assert go.code == 0, go.out
+    return go, py
+
+
+@pytest.mark.parametrize("pulled", [True, False], ids=["pulled", "not-pulled"])
+def test_retarget_after_nuking_a_squash_merged_parent(tmp_path, pulled):
+    """nuke moved B onto main already; retarget must still drop A's commits."""
     def setup(r: Repo) -> None:
         _squash_merge_parent(r)
-        r.git("branch", "-q", "-D", "A")
-        stack = json.loads((r.work / ".git" / "gx" / "stack.json").read_text())
-        stack["branches"] = {"B": {"parent": "main", "parent_head": stack["branches"]["B"]["parent_head"]}}
-        (r.work / ".git" / "gx" / "stack.json").write_text(json.dumps(stack))
+        if not pulled:
+            r.git("reset", "-q", "--hard", "HEAD~1")
 
-    go, _ = both(tmp_path, setup, ["retarget", "B", "main"], stdin="y\n")
+    go, py = _nuke_a(*both(tmp_path, setup, ["parent"]))
+    assert go.snap["stack"]["B"]["landed_parent"] == "A"
+    go, py = again(go, py, ["retarget", "B", "main"], "y\n")
+    for res in (go, py):
+        assert res.code == 0 and "Nothing to do" not in res.out, res.out
+        assert res.repo.subjects("B", "origin/main") == ["b1"]
+        assert res.repo.git("rev-parse", "B") == res.repo.git("rev-parse", "B", cwd=res.repo.origin)
+        assert "landed_parent" not in res.snap["stack"]["B"]
+    go, py = again(go, py, ["retarget", "B", "main"], "y\n")
+    assert "Nothing to do" in go.out and "Nothing to do" in py.out
+
+
+def test_retarget_after_nuking_a_merged_parent_finishes_after_a_conflict(tmp_path):
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.branch("B", "A")
+        r.commit("b1", "shared.txt", "from B\n")
+        r.stack({"A": "main", "B": "A"})
+        r.push("A", "B")
+        r.git("checkout", "-q", "main")
+        r.git("merge", "-q", "--squash", "A")
+        r.git("commit", "-q", "-m", "A (squashed)")
+        r.commit("m2", "shared.txt", "from main\n")
+        r.push("main")
+
+    go, py = _nuke_a(*both(tmp_path, setup, ["parent"]))
+    go, py = again(go, py, ["retarget", "B", "main"], "y\n")
+    for res in (go, py):
+        sha = res.repo.git("rev-parse", "--short=7", "REBASE_HEAD")
+        assert res.code == 1 and f"Stopped at commit: {sha} b1" in res.out, res.out
+    go, py = again(go, py, ["retarget", "B", "main"], "y\n", before=_resolve)
+    for res in (go, py):
+        assert "Nothing to do" not in res.out, res.out
+        assert "landed_parent" not in res.snap["stack"]["B"]
+    _has_commits(go, py, "B", ["b1"])
+
+
+def test_sync_clears_the_landed_parent(tmp_path):
+    go, py = _nuke_a(*both(tmp_path, _squash_merge_parent, ["parent"]))
+    go, py = again(go, py, ["sync"], before=lambda r: r.git("checkout", "-q", "B"))
+    assert go.code == 0 and "landed_parent" not in go.snap["stack"]["B"], go.out
+    go, py = again(go, py, ["retarget", "B", "main"], "y\n")
+    assert "Nothing to do" in go.out and "Nothing to do" in py.out
+
+
+def test_retarget_after_a_whole_merged_stack_was_deleted(tmp_path):
+    # Z is below A. Cleaning up A first compared its commits with the missing Z.
+    def setup(r: Repo) -> None:
+        r.branch("Z", "main", "z1")
+        r.branch("A", "Z", "a1")
+        r.branch("B", "A", "b1")
+        r.stack({"Z": "main", "A": "Z", "B": "A"})
+        r.push("Z", "A", "B")
+        r.git("checkout", "-q", "main")
+        for b in ("Z", "A"):
+            r.git("merge", "-q", "--squash", b)
+            r.git("commit", "-q", "-m", f"{b} (squashed)")
+        r.push("main")
+
+    go, py = both(tmp_path, setup, ["sweep", "--yes"], "y\ny\ny\n")
     assert go.code == 0, go.out
-    assert "Nothing to do" not in go.out
-    assert go.repo.subjects("B", "main") == ["b1"]
-    assert go.repo.git("rev-parse", "B") == go.repo.git("rev-parse", "B", cwd=go.repo.origin)
+    assert go.snap["stack"]["B"]["parent"] == "main" and go.snap["stack"]["B"]["landed_parent"] == "A"
+    go, py = again(go, py, ["retarget", "B", "main"], "y\n")
+    _has_commits(go, py, "B", ["b1"])
+
+
+@pytest.mark.parametrize("merge", [True, False], ids=["merge", "linear"])
+def test_retarget_onto_the_trunk_it_is_stacked_on_changes_nothing(tmp_path, merge):
+    # main moved on. Retarget rebased B, which flattened its merge and lost
+    # what only the merge commit had, and force-pushed that.
+    def setup(r: Repo) -> None:
+        r.branch("B", "main", "b1")
+        r.stack({"B": "main"})
+        r.git("checkout", "-q", "main")
+        r.commit("m2")
+        r.push("main")
+        r.git("checkout", "-q", "B")
+        if merge:
+            r.git("merge", "-q", "--no-ff", "--no-commit", "main")
+            r.write("glue.txt", "glue\n")
+            r.git("add", "glue.txt")
+            r.git("commit", "-q", "-m", "merge main")
+        r.push("B")
+        r.git("checkout", "-q", "main")
+        r.commit("m3")
+        r.push("main")
+        r.b_tip = r.git("rev-parse", "B")  # type: ignore[attr-defined]
+
+    go, py = both(tmp_path, setup, ["retarget", "B", "main"], "y\n")
+    for res in (go, py):
+        assert "Nothing to do" in res.out, res.out
+        assert res.repo.git("rev-parse", "B") == res.repo.b_tip  # type: ignore[attr-defined]
+
+
+def test_retarget_keeps_merges_when_the_branch_is_on_the_target_already(tmp_path):
+    # A is merged and B has merged main since: there is nothing to rebase.
+    def setup(r: Repo) -> None:
+        _retarget_stack(r)
+        r.git("checkout", "-q", "main")
+        r.git("merge", "-q", "--no-ff", "-m", "merge A", "A")
+        r.push("main")
+        r.git("checkout", "-q", "B")
+        r.git("merge", "-q", "--no-ff", "--no-commit", "main")
+        r.write("glue.txt", "glue\n")
+        r.git("add", "glue.txt")
+        r.git("commit", "-q", "-m", "merge main")
+
+    go, py = both(tmp_path, setup, ["retarget", "B", "main"], "y\n")
+    assert go.snap["stack"]["B"]["parent"] == "main"
+    _has_commits(go, py, "B", ["merge main", "b1"])
+    for res in (go, py):
+        assert res.repo.git("show", "B:glue.txt") == "glue"
 
 
 def test_nuking_an_unmerged_parent_keeps_its_commits_in_the_child(tmp_path):
@@ -2634,6 +2747,80 @@ def test_sync_after_amending_the_parent_stops_on_the_old_commit(tmp_path):
         assert res.repo.git("diff", "--name-only", "--diff-filter=U") == "a1.txt"
     go, py = again(go, py, ["sync", "--continue", "--no-fetch"], before=lambda r: r.git("rebase", "--skip"))
     _has_commits(go, py, "B", ["b1", "a1 fixed"])
+
+
+def test_sync_names_the_commit_it_stopped_at(tmp_path):
+    # Here the old a1 is gone from A's new version without a conflict, and the
+    # rebase stops on B's own commit: git rebase --skip would drop that.
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1")
+        r.branch("B", "A")
+        r.commit("b1", "shared.txt", "from B\n")
+        r.stack({"A": "main", "B": "A"})
+        r.push("A", "B")
+        r.git("checkout", "-q", "A")
+        r.write("shared.txt", "from A\n")
+        r.git("add", "shared.txt")
+        r.git("commit", "-q", "--amend", "-m", "a1 and more")
+        r.git("checkout", "-q", "B")
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch"])
+    for res in (go, py):
+        sha = res.repo.git("rev-parse", "--short=7", "refs/heads/B")
+        assert res.code != 0 and f"  Stopped at commit: {sha} b1\n" in res.out, res.out
+
+
+def test_removing_a_dropped_commit_from_the_branches_above(tmp_path):
+    # As sync.mdx advises for a stack of more than two levels.
+    def setup(r: Repo) -> None:
+        r.branch("A", "main", "a1", "a2")
+        r.branch("B", "A", "b1")
+        r.branch("C", "B", "c1")
+        r.stack({"A": "main", "B": "A", "C": "B"})
+        r.push("A", "B", "C")
+        a2 = r.git("rev-parse", "A")
+        r.git("checkout", "-q", "A")
+        r.git("reset", "-q", "--hard", "HEAD~1")
+        r.git("rebase", "-q", "--update-refs", "--onto", "A", a2, "C")
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch"])
+    _has_commits(go, py, "B", ["b1", "a1"])
+    _has_commits(go, py, "C", ["c1", "b1", "a1"])
+
+
+def test_sync_continue_lists_what_it_leaves_out_of_a_branch_that_merged_main(tmp_path):
+    # B has merged a newer main than A was on, so the merge base of B and the
+    # new A isn't below the saved fork point, and nothing was listed.
+    def setup(r: Repo) -> None:
+        r.branch("A", "main")
+        r.commit("a1", "cf.txt", "from A\n")
+        r.commit("a2")
+        r.branch("B", "A", "b1")
+        r.stack({"A": "main", "B": "A"})
+        r.push("A", "B")
+        r.git("checkout", "-q", "main")
+        r.commit("m2")
+        r.push("main")
+        r.git("checkout", "-q", "B")
+        r.git("merge", "-q", "--no-ff", "-m", "merge main", "main")
+        r.push("B")
+        r.git("checkout", "-q", "main")
+        r.commit("m3", "cf.txt", "from main\n")
+        r.push("main")
+        r.git("checkout", "-q", "B")
+
+    def drop_a2(r: Repo) -> None:
+        _resolve_cf(r)
+        r.git("checkout", "-q", "A")
+        r.git("reset", "-q", "--hard", "HEAD~1")
+
+    go, py = both(tmp_path, setup, ["sync", "--no-fetch"])
+    assert "Sync stopped at A." in go.out, go.out
+    go, py = again(go, py, ["sync", "--continue", "--no-fetch"], before=drop_a2)
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert "Leaving out of B 2 commits that A changed or dropped:" in res.out and " a2\n" in res.out, res.out
+        assert "a2" not in res.repo.subjects("B", "main")
 
 
 @pytest.mark.parametrize("extra", [["a3"], []], ids=["more", "only-a2"])

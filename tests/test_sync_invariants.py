@@ -29,8 +29,9 @@ After every step it checks that
 A second test (test_sync_after_rework) covers a stopped sync that is never
 continued: the user finishes or abandons it by hand, then splits, renames,
 nukes, deletes and recreates branches, moves a commit to a branch's existing
-child, retargets or stacks them, and runs a plain gx sync much later, up to
-three times over. There it checks that every branch, local or pushed, keeps
+child, retargets or stacks them, lands one on main, merges main into one, and
+runs a plain gx sync much later, up to three times over. A gx retarget that
+stops on a conflict is resolved and run again, or aborted. There it checks that every branch, local or pushed, keeps
 every commit the user made on it or moved to it. Only gx retarget onto another
 parent may drop one, when it is at or below the branch's parent_head in
 stack.json: that one counts as the old parent's.
@@ -761,11 +762,11 @@ class Reworked:
             self.check_wants(child)
         return True
 
-    def nuke(self) -> bool:
+    def nuke(self, branch: str = "") -> bool:
         names = list(self.parents)
         if len(names) < 2:
             return False
-        branch = self.rng.choice(names)
+        branch = branch or self.rng.choice(names)
         self.note(f"nukes {branch}")
         self.pair.each(lambda r: r.git("checkout", "-q", "main"))
         if not self.gx("nuke", branch, "-y"):
@@ -786,10 +787,75 @@ class Reworked:
             below |= more
         target = self.rng.choice([b for b in self.ordered() if b not in below])
         self.note(f"retargets {branch} onto {target}")
-        may_go = self.parents_commits().get(branch, set()) if target != self.parents[branch] else set()
-        if self.gx("retarget", branch, target):
+        # Nuke moves a child onto target itself once its old parent landed there.
+        landed = self.pair.go.snapshot()["stack"].get(branch, {}).get("landed_parent")
+        may_go = self.parents_commits().get(branch, set()) if target != self.parents[branch] or landed else set()
+        before = self.pair.go.git("rev-parse", f"refs/heads/{branch}")
+        args = ["retarget", branch, target]
+        code, text, _, _ = self.pair.gx(args, "y\n")["go"]
+        ctx = self.pair.context(text)
+        if target == self.parents[branch] and not landed:
+            assert "Nothing to do" in text, ctx
+            assert self.pair.go.git("rev-parse", f"refs/heads/{branch}") == before, ctx
+            return True
+        if rebasing(self.pair.go):
+            if self.rng.random() < 0.3:
+                self.pair.each(lambda r: r.git("rebase", "--abort"))
+                return True
+            tag = self.next("r")
+            self.pair.each(lambda r: resolve(r, tag))
+            self.note(f"resolves {branch} and runs gx retarget again")
+            code, text, _, after = self.pair.gx(args, "y\n")["go"]
+            ctx = self.pair.context(text)
+            assert code == 0 and not rebasing(self.pair.go) and "Nothing to do" not in text, ctx
+            assert after["stack"][branch]["parent"] == target and "landed_parent" not in after["stack"][branch], ctx
+            tips = [self.pair.go.git("rev-parse", f"refs/heads/{branch}", cwd=d)
+                    for d in (self.pair.go.work, self.pair.go.origin)]
+            assert tips[0] == tips[1], f"{branch} isn't pushed\n{ctx}"
+        if code == 0 or "Rebased but failed to push" in text:
             self.parents[branch] = target
             self.check_wants(branch, may_go)
+        return True
+
+    def land(self) -> bool:
+        """Merge or squash the lowest branch of the stack into main, then nuke it."""
+        branches = [b for b, p in self.parents.items() if p == "main"]
+        if len(self.parents) < 2 or not branches:
+            return False
+        branch = self.rng.choice(branches)
+        squash = self.rng.random() < 0.6
+        subject = self.next("landed")
+
+        def merge(r: Repo) -> bool:
+            r.git("checkout", "-q", "main")
+            how = ["--squash"] if squash else ["--no-ff", "-m", subject]
+            if not git_ok(r, "merge", "-q", *how, f"refs/heads/{branch}"):
+                r.git("reset", "-q", "--merge")
+                return False
+            if squash and not git_ok(r, "diff", "--cached", "--quiet"):
+                r.git("commit", "-q", "-m", subject)
+            r.push("main")
+            return True
+        if not all([merge(r) for r in self.pair.repos.values()]):
+            return False
+        self.note(f"{'squash-' if squash else ''}merges {branch} into main")
+        self.nuke(branch)
+        return True
+
+    def merge_main(self) -> bool:
+        """Merge main into a branch, as GitHub's "Update branch" does."""
+        branch = self.rng.choice(list(self.parents))
+        subject = self.next("merge")
+
+        def merge(r: Repo) -> bool:
+            r.git("checkout", "-q", branch)
+            if git_ok(r, "merge", "-q", "--no-ff", "-m", subject, "refs/heads/main"):
+                return True
+            r.git("merge", "--abort")
+            return False
+        if not all([merge(r) for r in self.pair.repos.values()]):
+            return False
+        self.note(f"merges main into {branch}")
         return True
 
     def stack(self) -> bool:
@@ -813,8 +879,8 @@ class Reworked:
         return True
 
     def step(self) -> None:
-        steps = [self.split, self.split, self.split, self.move, self.move, self.nuke, self.retarget, self.stack,
-                 self.drop]
+        steps = [self.split, self.split, self.split, self.move, self.move, self.nuke, self.retarget,
+                 self.retarget, self.stack, self.drop, self.land, self.merge_main]
         while not self.rng.choice(steps)():
             pass
 

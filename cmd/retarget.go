@@ -68,17 +68,20 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 
 	dryRun, _ := cmd.Flags().GetBool("dry-run")
 	oldParent := cfg.ParentOf(branch)
-	plan, ok := planRetarget(branch, newTarget, oldParent, cfg.ParentHeadOf(branch), trunkNames(cfg)[newTarget])
+	landedParent := cfg.LandedParentOf(branch)
+	plan, ok := planRetarget(branch, newTarget, oldParent, cfg.ParentHeadOf(branch), landedParent, trunkNames(cfg)[newTarget])
 	if !ok {
 		return nil
 	}
-	if oldParent == newTarget && plan.fork == plan.base {
+	if plan.nothing {
 		ui.PrintInfo(fmt.Sprintf("%s is already based on %s. Nothing to do.", branch, newTarget))
 		return nil
 	}
 	shownParent := oldParent
 	if shownParent == "" {
 		shownParent = safeShort(plan.fork, 7)
+	} else if oldParent == newTarget {
+		shownParent = landedParent + " (merged)"
 	}
 
 	fmt.Println()
@@ -87,6 +90,10 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 	fmt.Printf("  New parent: %s\n\n", newTarget)
 
 	if dryRun {
+		rebase := fmt.Sprintf("  2. Run: git rebase --onto %s %s %s", plan.baseName, plan.fork, branch)
+		if plan.inPlace() {
+			rebase = fmt.Sprintf("  2. No rebase: %s already is on %s", branch, plan.baseName)
+		}
 		ui.PrintDryRun([]string{
 			fmt.Sprintf("Would retarget %s:", branch),
 			fmt.Sprintf("  Current parent: %s", shownParent),
@@ -94,7 +101,7 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 			"",
 			"Steps:",
 			"  1. Fetch remote",
-			fmt.Sprintf("  2. Run: git rebase --onto %s %s %s", plan.baseName, plan.fork, branch),
+			rebase,
 			"  3. Push with --force-with-lease",
 			"  4. Update stack config",
 			"  5. Attempt PR retarget via gh CLI",
@@ -122,24 +129,29 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 
 	fmt.Println("  Fetching latest from remote...")
 	git.Run("fetch", "origin")
-	// The fetch may have moved origin/<target>; the fork point is unchanged.
-	baseName, baseRef := retargetBase(newTarget)
-	base := git.RunUnchecked("rev-parse", "--verify", "-q", baseRef)
+	// The fetch may have moved origin/<target>.
+	plan = plan.onto(newTarget)
+	baseName, base := plan.baseName, plan.base
 	oldHead := git.RunUnchecked("rev-parse", "--verify", "-q", "refs/heads/"+branch)
 	leases := git.IntegratedRemoteTips("origin", git.LocalBranchHeads(), []string{branch})
 
-	fmt.Printf("  Rebasing %s onto %s (using --onto)...\n", branch, baseName)
-	out, err := git.RunCombined(git.RebaseArgs("--onto", base, plan.fork, branch)...)
-	if err != nil {
-		handleRebaseConflict(out, fmt.Sprintf("gx retarget %s %s", branch, newTarget))
-		return nil
-	}
-	tip := git.RunUnchecked("rev-parse", "--verify", "-q", "refs/heads/"+branch)
-	own := git.CountCommits(plan.fork, oldHead)
-	if !git.IsAncestor(base, tip) || git.CountCommits(base, tip) > own {
-		ui.PrintError(fmt.Sprintf("%s did not end up on %s with only its own %d commits. Nothing was pushed.", branch, baseName, own))
-		fmt.Printf("  To put it back: git reset --keep %s\n", oldHead)
-		return nil
+	if plan.inPlace() {
+		// Rebasing it where it is would only flatten its merges.
+		fmt.Printf("  %s already is on %s, no rebase needed.\n", branch, baseName)
+	} else {
+		fmt.Printf("  Rebasing %s onto %s (using --onto)...\n", branch, baseName)
+		out, err := git.RunCombined(git.RebaseArgs("--onto", base, plan.fork, branch)...)
+		if err != nil {
+			handleRebaseConflict(out, fmt.Sprintf("gx retarget %s %s", branch, newTarget))
+			return nil
+		}
+		tip := git.RunUnchecked("rev-parse", "--verify", "-q", "refs/heads/"+branch)
+		own, now := git.CountCommits(plan.fork, oldHead), git.CountCommits(base, tip)
+		if !git.IsAncestor(base, tip) || own < 0 || now < 0 || now > own {
+			ui.PrintError(fmt.Sprintf("%s did not end up on %s with only its own commits. Nothing was pushed.", branch, baseName))
+			fmt.Printf("  To put it back: git reset --keep %s\n", oldHead)
+			return nil
+		}
 	}
 
 	if err := git.ForcePushBranches("origin", []string{branch}, leases)[branch]; err != nil {
@@ -169,9 +181,30 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 }
 
 type retargetPlan struct {
+	tip      string // the branch's tip
 	fork     string // commits after this are the branch's own and get moved
 	base     string // SHA of what they are moved onto
 	baseName string // origin/<target> or <target>
+	nothing  bool   // the branch already is stacked on the target
+}
+
+// onto returns the plan with the target's current tip as base. When the
+// branch contains that and it contains the fork point, the branch's own
+// commits are the ones after the base.
+func (p retargetPlan) onto(target string) retargetPlan {
+	var ref string
+	p.baseName, ref = retargetBase(target)
+	p.base = git.RunUnchecked("rev-parse", "--verify", "-q", ref)
+	if p.fork != p.base && git.IsAncestor(p.base, p.tip) && git.IsAncestor(p.fork, p.base) {
+		p.fork = p.base
+	}
+	return p
+}
+
+// inPlace reports whether the branch already has its own commits on top of
+// the base, so there is nothing to rebase.
+func (p retargetPlan) inPlace() bool {
+	return p.fork == p.base && git.IsAncestor(p.base, p.tip)
 }
 
 // planRetarget works out which commits of branch are its own: those after
@@ -181,26 +214,27 @@ type retargetPlan struct {
 // by hand), the fork point is the target itself, so nothing is replayed twice.
 //
 // When the target already is the branch's parent, there is nothing to do
-// unless it is a trunk the parent_head has landed in: nuke or sweep moved the
-// branch there after its parent was merged, or the trunk moved on. Any other
-// parent may have lost commits below parent_head that the branch is to keep.
-func planRetarget(branch, target, oldParent, parentHead string, trunk bool) (retargetPlan, bool) {
-	var baseRef string
-	p := retargetPlan{}
-	p.baseName, baseRef = retargetBase(target)
-	p.base = git.RunUnchecked("rev-parse", "--verify", "-q", baseRef)
-	tip := git.RunUnchecked("rev-parse", "--verify", "-q", "refs/heads/"+branch)
+// unless gx moved the branch there because its old parent landed and was
+// deleted (landedParent), and the branch wasn't synced or retargeted since.
+// parent_head then is that parent's tip. A target other than a trunk may have
+// lost those commits again, and the branch is to keep them then.
+func planRetarget(branch, target, oldParent, parentHead, landedParent string, trunk bool) (retargetPlan, bool) {
+	p := retargetPlan{tip: git.RunUnchecked("rev-parse", "--verify", "-q", "refs/heads/"+branch)}
+	p = p.onto(target)
+	tip := p.tip
 	oldParentTip := ""
 	if oldParent != "" {
 		oldParentTip = git.RunUnchecked("rev-parse", "--verify", "-q", "refs/heads/"+oldParent)
 	}
 	tipOK, headOK := git.IsAncestor(oldParentTip, tip), git.IsAncestor(parentHead, tip)
 	switch {
+	case oldParent == target && (landedParent == "" || headOK && !trunk && !git.Integrated(p.base, parentHead)):
+		p.nothing = true
+		return p, true
+	case oldParent == target && headOK:
+		p.fork = parentHead
 	case oldParent == target:
-		p.fork = p.base
-		if trunk && headOK && git.Integrated(p.base, parentHead) {
-			p.fork = parentHead
-		}
+		p.fork, _ = git.MergeBase(tip, p.base)
 	case headOK && !(tipOK && git.IsAncestor(parentHead, oldParentTip)):
 		p.fork = parentHead
 	case tipOK:
@@ -219,7 +253,7 @@ func planRetarget(branch, target, oldParent, parentHead string, trunk bool) (ret
 		ui.PrintWarning(fmt.Sprintf("No saved parent for %s. Using merge-base.", branch))
 		p.fork = mb
 	}
-	return p, true
+	return p.onto(target), true
 }
 
 // retargetBase picks what to rebase onto: origin/<target> when there is one,

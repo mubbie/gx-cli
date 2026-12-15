@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import typer
@@ -39,6 +40,7 @@ from gx.utils.git import (
 )
 from gx.utils.stack import (
     get_descendants,
+    get_landed_parent,
     get_parent,
     get_parent_head,
     load_stack_config,
@@ -88,11 +90,14 @@ def retarget(
 
     old_parent = get_parent(branch) or ""
     trunk = new_target in _trunk_names(load_stack_config())
-    fork, base, base_name = _plan(branch, new_target, old_parent, get_parent_head(branch) or "", trunk)
-    if old_parent == new_target and fork == base:
+    landed_parent = get_landed_parent(branch)
+    plan = _plan(branch, new_target, old_parent, get_parent_head(branch) or "", landed_parent, trunk)
+    if plan.nothing:
         print_info(f"{branch} is already based on {new_target}. Nothing to do.")
         raise typer.Exit(0)
-    shown_parent = old_parent or fork[:7]
+    shown_parent = old_parent or plan.fork[:7]
+    if old_parent == new_target:
+        shown_parent = f"{landed_parent} (merged)"
 
     console.print()
     console.print(f"[bold]Retargeting {escape(branch)} onto {escape(new_target)}...[/bold]")
@@ -102,6 +107,9 @@ def retarget(
     console.print()
 
     if dry_run:
+        rebase = f"Run: git rebase --onto {plan.base_name} {plan.fork} {branch}"
+        if plan.in_place():
+            rebase = f"No rebase: {branch} already is on {plan.base_name}"
         print_dry_run([
             f"Would retarget {branch}:",
             f"  Current parent: {shown_parent}",
@@ -109,7 +117,7 @@ def retarget(
             "",
             "Steps:",
             "  1. Fetch remote",
-            f"  2. Run: git rebase --onto {base_name} {fork} {branch}",
+            f"  2. {rebase}",
             "  3. Push with --force-with-lease",
             "  4. Update stack config",
             "  5. Attempt PR retarget via gh CLI",
@@ -136,24 +144,28 @@ def retarget(
 
     console.print("  Fetching latest from remote...")
     run_git(["fetch", "origin"], check=False)
-    # The fetch may have moved origin/<target>; the fork point is unchanged.
-    base_name, base_ref = _retarget_base(new_target)
-    base = run_git(["rev-parse", "--verify", "-q", base_ref], check=False)
+    # The fetch may have moved origin/<target>.
+    plan = plan.onto(new_target)
+    base_name, base = plan.base_name, plan.base
     old_head = run_git(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], check=False)
     leases = integrated_remote_tips(get_local_branch_heads(), [branch])
 
-    console.print(f"  Rebasing {branch} onto {base_name} (using --onto)...", markup=False)
-    # No timeout: killing a rebase half-way leaves the repo mid-operation.
-    result = run_git_process(rebase_args("--onto", base, fork, branch))
-    if result.returncode != 0:
-        _handle_rebase_failure(result.stdout + result.stderr, f"gx retarget {branch} {new_target}")
-        raise typer.Exit(1)
-    tip = run_git(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], check=False)
-    own = count_commits(fork, old_head)
-    if not is_ancestor(base, tip) or count_commits(base, tip) > own:
-        print_error(f"{branch} did not end up on {base_name} with only its own {own} commits. Nothing was pushed.")
-        console.print(f"  To put it back: git reset --keep {old_head}", markup=False, highlight=False)
-        raise typer.Exit(1)
+    if plan.in_place():
+        # Rebasing it where it is would only flatten its merges.
+        console.print(f"  {branch} already is on {base_name}, no rebase needed.", markup=False)
+    else:
+        console.print(f"  Rebasing {branch} onto {base_name} (using --onto)...", markup=False)
+        # No timeout: killing a rebase half-way leaves the repo mid-operation.
+        result = run_git_process(rebase_args("--onto", base, plan.fork, branch))
+        if result.returncode != 0:
+            _handle_rebase_failure(result.stdout + result.stderr, f"gx retarget {branch} {new_target}")
+            raise typer.Exit(1)
+        tip = run_git(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], check=False)
+        own, now = count_commits(plan.fork, old_head), count_commits(base, tip)
+        if not is_ancestor(base, tip) or own < 0 or now < 0 or now > own:
+            print_error(f"{branch} did not end up on {base_name} with only its own commits. Nothing was pushed.")
+            console.print(f"  To put it back: git reset --keep {old_head}", markup=False, highlight=False)
+            raise typer.Exit(1)
 
     push_error = force_push_branches([branch], expect=leases).get(branch)
     if push_error is None:
@@ -191,8 +203,34 @@ def retarget(
         raise typer.Exit(1)
 
 
-def _plan(branch: str, target: str, old_parent: str, parent_head: str, trunk: bool) -> tuple[str, str, str]:
-    """Return (fork point, base SHA, base name) for retargeting branch onto target.
+@dataclass(frozen=True)
+class _Plan:
+    tip: str  # the branch's tip
+    fork: str = ""  # commits after this are the branch's own and get moved
+    base: str = ""  # SHA of what they are moved onto
+    base_name: str = ""  # origin/<target> or <target>
+    nothing: bool = False  # the branch already is stacked on the target
+
+    def onto(self, target: str) -> _Plan:
+        """This plan with the target's current tip as base.
+
+        When the branch contains that and it contains the fork point, the
+        branch's own commits are the ones after the base.
+        """
+        base_name, ref = _retarget_base(target)
+        base = run_git(["rev-parse", "--verify", "-q", ref], check=False)
+        fork = self.fork
+        if fork != base and is_ancestor(base, self.tip) and is_ancestor(fork, base):
+            fork = base
+        return replace(self, fork=fork, base=base, base_name=base_name)
+
+    def in_place(self) -> bool:
+        """Whether the branch already has its own commits on top of the base, so there is nothing to rebase."""
+        return self.fork == self.base and is_ancestor(self.base, self.tip)
+
+
+def _plan(branch: str, target: str, old_parent: str, parent_head: str, landed_parent: str, trunk: bool) -> _Plan:
+    """Work out which commits of branch are its own and what to move them onto.
 
     The branch's own commits are those after its old parent's tip or the
     recorded parent_head, whichever the branch still contains and is newer.
@@ -201,21 +239,22 @@ def _plan(branch: str, target: str, old_parent: str, parent_head: str, trunk: bo
     point is the target itself, so nothing is replayed twice.
 
     When the target already is the branch's parent, there is nothing to do
-    unless it is a trunk the parent_head has landed in: nuke or sweep moved
-    the branch there after its parent was merged, or the trunk moved on. Any
-    other parent may have lost commits below parent_head that the branch is to
-    keep.
+    unless gx moved the branch there because its old parent landed and was
+    deleted (landed_parent), and the branch wasn't synced or retargeted since.
+    parent_head then is that parent's tip. A target other than a trunk may
+    have lost those commits again, and the branch is to keep them then.
     """
-    base_name, base_ref = _retarget_base(target)
-    base = run_git(["rev-parse", "--verify", "-q", base_ref], check=False)
-    tip = run_git(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], check=False)
+    plan = _Plan(run_git(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], check=False)).onto(target)
+    tip, base = plan.tip, plan.base
     old_parent_tip = (
         run_git(["rev-parse", "--verify", "-q", f"refs/heads/{old_parent}"], check=False) if old_parent else ""
     )
     tip_ok, head_ok = is_ancestor(old_parent_tip, tip), is_ancestor(parent_head, tip)
     fork = ""
     if old_parent == target:
-        fork = parent_head if trunk and head_ok and integrated(base, parent_head) else base
+        if not landed_parent or (head_ok and not trunk and not integrated(base, parent_head)):
+            return replace(plan, nothing=True)
+        fork = parent_head if head_ok else run_git(["merge-base", tip, base], check=False)
     elif head_ok and not (tip_ok and is_ancestor(parent_head, old_parent_tip)):
         fork = parent_head
     elif tip_ok:
@@ -230,7 +269,7 @@ def _plan(branch: str, target: str, old_parent: str, parent_head: str, trunk: bo
             print_error(f"Cannot determine old parent for {branch}.")
             raise typer.Exit(1)
         print_warning(f"No saved parent for {branch}. Using merge-base.")
-    return fork, base, base_name
+    return replace(plan, fork=fork).onto(target)
 
 
 def _retarget_base(target: str) -> tuple[str, str]:

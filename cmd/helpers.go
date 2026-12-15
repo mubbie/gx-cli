@@ -27,6 +27,12 @@ func handleRebaseConflict(output, next string) {
 	}
 	ui.PrintError("Rebase conflict encountered")
 	fmt.Println()
+	// Say which commit it is: when git rebase --skip is the way out, the user
+	// must know whose commit they are about to leave out.
+	if commit := git.RunUnchecked("log", "-1", "--no-show-signature", "--format=%H %s", "REBASE_HEAD"); commit != "" {
+		sha, subject, _ := strings.Cut(commit, " ")
+		fmt.Printf("  Stopped at commit: %s %s\n\n", safeShort(sha, 7), subject)
+	}
 	conflicts := git.RunUnchecked("diff", "--name-only", "--diff-filter=U")
 	if conflicts != "" {
 		fmt.Println("  Conflicting files:")

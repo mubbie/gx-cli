@@ -563,10 +563,6 @@ def _is_linear_chain(state: SyncState) -> bool:
     return all(state.parents[i] == state.chain[i - 1] for i in range(2, len(state.chain)))
 
 
-def _rebase_in_progress() -> bool:
-    return rebase_in_progress()
-
-
 def _handle_rebase_failure(output: str, next_step: str) -> None:
     """Show conflict info and resolution steps, ending with next_step.
 
@@ -583,6 +579,14 @@ def _handle_rebase_failure(output: str, next_step: str) -> None:
         return
     print_error("Rebase conflict encountered")
     console.print()
+
+    # Say which commit it is: when git rebase --skip is the way out, the user
+    # must know whose commit they are about to leave out.
+    commit = run_git(["log", "-1", "--no-show-signature", "--format=%H %s", "REBASE_HEAD"], check=False)
+    if commit:
+        sha, _, subject = commit.partition(" ")
+        console.print(f"  Stopped at commit: {sha[:7]} {subject}", markup=False, highlight=False, soft_wrap=True)
+        console.print()
 
     conflicts = run_git(["diff", "--name-only", "--diff-filter=U"], check=False)
     if conflicts:
@@ -653,6 +657,7 @@ def _record_parent_heads(config: dict, state: SyncState, branches: list[str]) ->
             raise GitError(f"branch {parent} disappeared during sync")
         if branch in config["branches"]:
             config["branches"][branch]["parent_head"] = heads[parent]
+            config["branches"][branch].pop("landed_parent", None)
     save_stack_config(config)
 
 
@@ -905,7 +910,8 @@ def _continue_left_out(state: SyncState) -> list[LeftOut]:
             continue
         fork = fork_point(heads[branch], heads[parent], graph.is_ancestor)
         base = state.fork_points[branch]
-        if fork and fork != base and graph.is_ancestor(fork, base):
+        # fork isn't below base when the branch had merged a newer trunk.
+        if fork and not graph.is_ancestor(base, fork):
             out += _find_left_out(branch, parent, heads, fork, base)
     return out
 

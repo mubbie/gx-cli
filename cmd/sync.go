@@ -659,7 +659,8 @@ func continueLeftOut(state *syncState) []leftOutCommits {
 			continue
 		}
 		fork, base := git.ForkPoint(graph.IsAncestor, heads[b], heads[p]), state.ForkPoints[b]
-		if fork != "" && fork != base && graph.IsAncestor(fork, base) {
+		// fork isn't below base when the branch had merged a newer trunk.
+		if fork != "" && !graph.IsAncestor(base, fork) {
 			out = append(out, findLeftOut(b, p, heads, fork, base)...)
 		}
 	}
@@ -911,7 +912,7 @@ func recordParentHeads(cfg *stack.Config, state *syncState, branches []string) e
 			return fmt.Errorf("branch %s disappeared during sync", p)
 		}
 		if meta, ok := cfg.Branches[b]; ok {
-			meta.ParentHead = sha
+			meta.ParentHead, meta.LandedParent = sha, ""
 		}
 	}
 	if err := cfg.Save(); err != nil {
