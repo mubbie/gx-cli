@@ -157,28 +157,40 @@ func loadSyncState() (*syncState, error) {
 	return s, nil
 }
 
-// syncStateFields lists every field of a saved state, and whether it must be
-// there. Fields left out when empty are optional.
-var syncStateFields = []struct {
+// syncStateFields lists every field of a saved state, whether it must be
+// there, and where it goes. Fields left out when empty are optional.
+func syncStateFields(s *syncState) []struct {
 	name     string
 	required bool
-}{
-	{"chain", true}, {"parents", true}, {"old_heads", true}, {"fork_points", true},
-	{"own_commits", true}, {"leases", true}, {"original_branch", true}, {"original_sha", true},
-	{"stopped_at", false}, {"pushed", false}, {"finished", false},
+	into     any
+} {
+	return []struct {
+		name     string
+		required bool
+		into     any
+	}{
+		{"chain", true, &s.Chain}, {"parents", true, &s.Parents}, {"old_heads", true, &s.OldHeads},
+		{"fork_points", true, &s.ForkPoints}, {"own_commits", true, &s.OwnCommits}, {"leases", true, &s.Leases},
+		{"original_branch", true, &s.Original}, {"original_sha", true, &s.OriginalSHA},
+		{"stopped_at", false, &s.Stopped}, {"pushed", false, &s.Pushed}, {"finished", false, &s.Finished},
+	}
 }
 
 // decodeSyncState reads a saved state strictly: the top level must be an
 // object holding every required field, and no field, list item or map value
 // may be null. encoding/json would read a null as the zero value, so a
-// damaged count of null would pass as 0.
+// damaged count of null would pass as 0. Each field is read from its exact
+// key only (encoding/json would also take "STOPPED_AT" for stopped_at);
+// other keys are ignored.
 func decodeSyncState(data []byte) (*syncState, error) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(data, &top); err != nil || top == nil {
 		return nil, errors.New("not an object")
 	}
 	isNull := func(raw json.RawMessage) bool { return string(raw) == "null" }
-	for _, f := range syncStateFields {
+	var s syncState
+	fields := syncStateFields(&s)
+	for _, f := range fields {
 		name := f.name
 		raw, ok := top[name]
 		if !ok {
@@ -208,9 +220,12 @@ func decodeSyncState(data []byte) (*syncState, error) {
 			}
 		}
 	}
-	var s syncState
-	if err := json.Unmarshal(data, &s); err != nil {
-		return nil, errors.New("a field has the wrong type")
+	for _, f := range fields {
+		if raw, ok := top[f.name]; ok {
+			if err := json.Unmarshal(raw, f.into); err != nil {
+				return nil, errors.New("a field has the wrong type")
+			}
+		}
 	}
 	return &s, nil
 }

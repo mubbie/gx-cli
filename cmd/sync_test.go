@@ -527,6 +527,25 @@ func TestDecodeSyncStateRefusesNullsAndMissingFields(t *testing.T) {
 	}
 }
 
+// encoding/json matches keys ignoring case: "STOPPED_AT" was read as
+// stopped_at, and a later "OWN_COMMITS" with a null count slipped past the
+// null check. Only the exact keys are read now; others are ignored, as in
+// the Python version.
+func TestDecodeSyncStateReadsOnlyExactKeys(t *testing.T) {
+	sha := strings.Repeat("1", 40)
+	data := []byte(`{"chain": ["main", "A"], "parents": ["", "main"],
+		"old_heads": {"main": "` + sha + `", "A": "` + sha + `"}, "fork_points": {"A": "` + sha + `"},
+		"own_commits": {"A": 1}, "leases": {}, "original_branch": "A", "original_sha": "` + sha + `",
+		"STOPPED_AT": "ghost", "OWN_COMMITS": {"A": null}, "Finished": {"A": "` + sha + `"}}`)
+	s, err := decodeSyncState(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Stopped != "" || s.OwnCommits["A"] != 1 || len(s.Finished) != 0 {
+		t.Fatalf("read a mis-cased key: stopped %q, counts %v, finished %v", s.Stopped, s.OwnCommits, s.Finished)
+	}
+}
+
 // stopInBAfterPushingA builds main -> A (a1, a2) -> B (b1), where b1 edits
 // the file a2 adds and conflicts with main, runs gx sync (it pushes A and
 // stops in B), finishes B's rebase and drops a2 from A.

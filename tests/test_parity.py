@@ -2533,6 +2533,24 @@ def test_sync_that_changes_nothing_keeps_what_a_stop_knew(tmp_path):
         assert r.git("rev-parse", "B") == r.git("rev-parse", "B", cwd=r.origin)
 
 
+@pytest.mark.parametrize("key", ["STOPPED_AT", "OWN_COMMITS", "Finished"])
+def test_sync_continue_reads_only_the_exact_keys(tmp_path, key):
+    # encoding/json matches keys ignoring case, so Go read "STOPPED_AT" as
+    # stopped_at and a second "OWN_COMMITS" with a null count as own_commits,
+    # where Python ignored them. Both ignore keys they don't know now.
+    def add_key(r: Repo) -> None:
+        _resolve_cf(r)
+        path = r.work / ".git" / "gx" / "sync_state.json"
+        data = json.loads(path.read_text())
+        data[key] = {"STOPPED_AT": "ghost", "OWN_COMMITS": {"B": None}, "Finished": {"A": "0" * 40}}[key]
+        path.write_text(json.dumps(data))
+
+    go, py = both(tmp_path, _stopped_on_a, ["sync", "--no-fetch"])
+    go, py = again(go, py, ["sync", "--continue", "--no-fetch"], before=add_key)
+    for res in (go, py):
+        assert res.code == 0 and "Stack sync complete." in res.out, res.out
+
+
 def test_sync_continue_checks_worktrees_like_a_fresh_sync(tmp_path):
     def abort_and_lock_b(r: Repo) -> None:
         r.git("rebase", "--abort")
