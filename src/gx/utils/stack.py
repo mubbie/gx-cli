@@ -143,14 +143,6 @@ def record_relationship(child: str, parent: str) -> None:
     save_stack_config(config)
 
 
-def update_parent_head(child: str, new_parent_head: str) -> None:
-    """Update the parent_head for a branch after sync/retarget."""
-    config = load_stack_config()
-    if child in config["branches"]:
-        config["branches"][child]["parent_head"] = new_parent_head
-        save_stack_config(config)
-
-
 def _get_branches(config: dict) -> dict:
     """Get the branches dict from a loaded config."""
     return dict(config.get("branches", {}))

@@ -53,12 +53,6 @@ type syncState struct {
 	// the commit it left the branch on. For a pushed branch that is the
 	// commit pushed, which is also its lease.
 	Finished map[string]string `json:"finished,omitempty"`
-	// ParentHeads and Reflogs say what a later gx sync must still find before
-	// it plans anything from this state (see carriedBase): the parent_head
-	// stack.json had for each branch it stacks on its parent in Parents, and
-	// the reflog of every chain branch (see git.ReflogMark).
-	ParentHeads map[string]string `json:"parent_heads,omitempty"`
-	Reflogs     map[string]string `json:"reflogs,omitempty"`
 	// resumed is set for gx sync --continue.
 	resumed bool
 	// start holds the branch heads as this run found them. A failed run puts
@@ -181,7 +175,6 @@ func syncStateFields(s *syncState) []struct {
 		{"fork_points", true, &s.ForkPoints}, {"own_commits", true, &s.OwnCommits}, {"leases", true, &s.Leases},
 		{"original_branch", true, &s.Original}, {"original_sha", true, &s.OriginalSHA},
 		{"stopped_at", false, &s.Stopped}, {"pushed", false, &s.Pushed}, {"finished", false, &s.Finished},
-		{"parent_heads", false, &s.ParentHeads}, {"reflogs", false, &s.Reflogs},
 	}
 }
 
@@ -331,39 +324,6 @@ func (s *syncState) unfinishedOutside(chain []string) []string {
 	return out
 }
 
-// forgetStoppedBranch makes later syncs plan branch, and the branches stacked
-// on it, without the saved state of a stopped sync. nuke, sweep, retarget and
-// stack call it for each branch they delete, move or create. The rest of the
-// state stays for gx sync --continue, which does its own checks.
-func forgetStoppedBranch(branch string) {
-	s := stoppedSync()
-	if s == nil {
-		return
-	}
-	_, entry := s.ParentHeads[branch]
-	_, log := s.Reflogs[branch]
-	if entry || log {
-		delete(s.ParentHeads, branch)
-		delete(s.Reflogs, branch)
-		// Best effort: carriedBase checks the branch itself as well.
-		_ = s.save()
-	}
-}
-
-// noteIdentity records, for a state about to be saved, what stack.json and
-// the reflogs say about its branches now.
-func (s *syncState) noteIdentity(cfg *stack.Config) {
-	s.ParentHeads, s.Reflogs = map[string]string{}, map[string]string{}
-	for i, b := range s.Chain {
-		if i > 0 && cfg.ParentOf(b) == s.Parents[i] {
-			s.ParentHeads[b] = cfg.ParentHeadOf(b)
-		}
-		if mark := git.ReflogMark(git.Reflog(b)); mark != "" {
-			s.Reflogs[b] = mark
-		}
-	}
-}
-
 func runSync(cmd *cobra.Command, args []string) error {
 	if err := git.EnsureRepo(); err != nil {
 		return err
@@ -453,18 +413,14 @@ func runSync(cmd *cobra.Command, args []string) error {
 	state.start = state.OldHeads
 	var problems []string
 	_, before := state.view()
-	prev := stoppedSync()
-	var leftOut []leftOutCommits
 	for i, b := range syncBranches {
 		p := parents[i+1]
-		fork, _ := git.ForkPointWith(before.IsAncestor, heads[b], heads[p], cfg.ParentHeadOf(b))
+		// The parent's tip alone decides, whatever parent_head or a stopped
+		// sync's state says: a commit taken off the parent may have been moved
+		// to b on purpose, so it stays on b.
+		fork := git.ForkPoint(before.IsAncestor, heads[b], heads[p])
 		if fork == "" {
 			problems = append(problems, fmt.Sprintf("%s and %s have no common history", b, p))
-		}
-		// A stopped sync may know of later commits that were the parent's.
-		if base := prev.carriedBase(cfg, b, p, heads[b]); isLater(before.IsAncestor, fork, base) {
-			leftOut = append(leftOut, findLeftOut(b, p, heads, fork, base)...)
-			fork = base
 		}
 		state.ForkPoints[b] = fork
 		state.OwnCommits[b] = before.CountNew(fork, heads[b])
@@ -486,7 +442,6 @@ func runSync(cmd *cobra.Command, args []string) error {
 		for i, b := range syncBranches {
 			actions = append(actions, fmt.Sprintf("Rebase %s onto %s", b, parents[i+1]))
 		}
-		actions = append(actions, leftOutPlan(leftOut)...)
 		actions = append(actions, fmt.Sprintf("Push %s with %s", strings.Join(syncBranches, ", "), strings.Join(git.ForcePushArgs(), " ")))
 		// Dry run never touches the network: compare against the last-known remote ref.
 		if st := git.CheckUpstream(root, false); st.Behind > 0 {
@@ -518,7 +473,6 @@ func runSync(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	printLeftOut(leftOut)
 	// Before rewriting anything, note which remote tips each branch already contains.
 	state.Leases = git.IntegratedRemoteTips("origin", heads, syncBranches)
 	// A saved state of an earlier stopped sync stays until this run has
@@ -545,8 +499,8 @@ func runSync(cmd *cobra.Command, args []string) error {
 	return finishSync(cfg, state)
 }
 
-// stoppedSync returns the saved state of a sync that stopped and is now
-// planned afresh, or nil without a readable one.
+// stoppedSync returns the saved state of a sync that stopped, or nil without
+// a readable one.
 func stoppedSync() *syncState {
 	if prev, err := loadSyncState(); err == nil {
 		return prev
@@ -554,98 +508,30 @@ func stoppedSync() *syncState {
 	return nil
 }
 
-// carriedBase returns the last commit of parent's below b's own commits that
-// the stopped sync s knew, or "" unless s provably still describes b, now on
-// tip. gx sync then plans b from stack.json and the parent's tip alone: a
-// commit dropped from the parent that comes back on b is seen and dropped
-// again, a commit of b's left out by mistake may be lost.
-//
-// All of this must hold:
-//
-//   - s synced b onto the same parent and hadn't finished it (a finished
-//     branch has an up-to-date parent_head);
-//   - stack.json has the parent and parent_head for b that it had then;
-//   - the reflogs of b and parent start with what they held then. Git deletes
-//     the reflog with the branch and moves it on a rename, so a branch that
-//     was deleted and made again, or took over the name, has another one;
-//   - b still contains its own commits as the sync knew them: the commit it
-//     was on, with commits on top of the fork point planned for it, or the
-//     result of its rebase onto the commit the sync left parent on, as git
-//     recorded it in the reflog when the user finished that rebase. A branch
-//     reset and built anew contains neither. One that contains both (merged
-//     by hand) is ambiguous.
-func (s *syncState) carriedBase(cfg *stack.Config, b, parent, tip string) string {
-	if s == nil {
-		return ""
-	}
-	i := indexOf(s.Chain, b)
-	if i <= 0 || s.Parents[i] != parent || s.Finished[b] != "" {
-		return ""
-	}
-	if head, ok := s.ParentHeads[b]; !ok || cfg.ParentOf(b) != parent || cfg.ParentHeadOf(b) != head {
-		return ""
-	}
-	log := git.Reflog(b)
-	n := git.ReflogContinues(log, s.Reflogs[b])
-	if n == 0 || log[n-1].SHA != s.OldHeads[b] || git.ReflogContinues(git.Reflog(parent), s.Reflogs[parent]) == 0 {
-		return ""
-	}
-	old, fork := s.OldHeads[b], s.ForkPoints[b]
-	onOld := old != fork && git.IsAncestor(fork, old) && git.IsAncestor(old, tip)
-	rebased := false
-	if onto := s.Finished[parent]; onto != "" {
-		for j := n; j < len(log) && !rebased; j++ {
-			rebased = log[j].FinishedRebase(b, onto) && log[j].SHA != onto &&
-				git.IsAncestor(old, log[j-1].SHA) && git.IsAncestor(log[j].SHA, tip)
-		}
-	}
-	switch {
-	case onOld && !rebased:
-		return fork
-	case rebased && !onOld:
-		return s.Finished[parent]
-	}
-	return ""
-}
-
-// isLater reports whether base is a later commit than fork on the same line.
-// When neither contains the other, fork stands: base then never leaves out
-// anything but the commits between the two.
-func isLater(isAncestor func(a, b string) bool, fork, base string) bool {
-	return fork != "" && base != "" && base != fork && isAncestor(fork, base)
-}
-
-// leftOutCommits are commits a sync leaves out of a branch only because of
-// what a stopped sync saved: a plan without it would keep them.
+// leftOutCommits are commits gx sync --continue leaves out of a branch
+// because the user changed its parent, the branch the sync stopped in: they
+// were the parent's when the sync started.
 type leftOutCommits struct {
 	branch, parent, tip string
 	commits             []string // "<short SHA> <subject>", newest first
 }
 
-// findLeftOut lists the commits in fork..base that parent doesn't have, not
-// even rebased or amended (the same patch, or the same author, time and
-// subject). It returns nothing when there are none.
+// findLeftOut lists the commits in fork..base whose change isn't in parent:
+// parent contains neither the commit nor one with the same patch. A commit
+// the user amended is listed too. So is every merge: git can't compare those.
+// It returns nothing when there are none.
 func findLeftOut(b, parent string, heads map[string]string, fork, base string) []leftOutCommits {
-	const format = "--format=%H%x09%an%x09%ae%x09%at%x09%s"
 	kept := map[string]bool{}
 	for _, line := range strings.Split(git.RunUnchecked("cherry", heads[parent], base, fork), "\n") {
 		if sha, ok := strings.CutPrefix(line, "- "); ok {
 			kept[sha] = true
 		}
 	}
-	inParent := map[string]bool{}
-	for _, line := range strings.Split(git.RunUnchecked("log", "--no-show-signature", format, base+".."+heads[parent]), "\n") {
-		_, stamp, _ := strings.Cut(line, "\t")
-		inParent[stamp] = true
-	}
 	var commits []string
-	for _, line := range strings.Split(git.RunUnchecked("log", "--no-show-signature", "--no-merges", format, fork+".."+base, "^"+heads[parent]), "\n") {
-		sha, stamp, ok := strings.Cut(line, "\t")
-		if !ok || kept[sha] || inParent[stamp] {
-			continue
+	for _, line := range strings.Split(git.RunUnchecked("log", "--no-show-signature", "--format=%H%x09%s", fork+".."+base, "^"+heads[parent]), "\n") {
+		if sha, subject, ok := strings.Cut(line, "\t"); ok && !kept[sha] {
+			commits = append(commits, safeShort(sha, 7)+" "+subject)
 		}
-		f := strings.SplitN(stamp, "\t", 4)
-		commits = append(commits, safeShort(sha, 7)+" "+f[len(f)-1])
 	}
 	if len(commits) == 0 {
 		return nil
@@ -654,7 +540,7 @@ func findLeftOut(b, parent string, heads map[string]string, fork, base string) [
 }
 
 func (l leftOutCommits) summary() string {
-	return fmt.Sprintf("%d commit%s that %s no longer has", len(l.commits), ui.Plural(len(l.commits)), l.parent)
+	return fmt.Sprintf("%d commit%s that %s changed or dropped", len(l.commits), ui.Plural(len(l.commits)), l.parent)
 }
 
 func leftOutPlan(list []leftOutCommits) []string {
@@ -730,12 +616,12 @@ func continueSync(dryRun, noFetch bool) error {
 	}
 	root := state.Chain[0]
 	problems := lockedBranches(state.Chain[1:])
-	leftOut := continueLeftOut(cfg, state)
+	leftOut := continueLeftOut(state)
 	if dryRun {
 		if st := git.CheckUpstream(root, false); st.Behind > 0 {
 			problems = append(problems, fmt.Sprintf("%s is %d commit%s behind %s", root, st.Behind, ui.Plural(st.Behind), st.Ref))
 		}
-		actions := append(continuePlan(state), leftOutPlan(leftOut)...)
+		actions := continuePlan(state, leftOutPlan(leftOut))
 		if len(problems) > 0 {
 			actions = append(actions, "")
 			for _, p := range problems {
@@ -764,7 +650,7 @@ func continueSync(dryRun, noFetch bool) error {
 
 // continueLeftOut lists what --continue leaves out of the branches the sync
 // hasn't reached because of the fork points it saved.
-func continueLeftOut(cfg *stack.Config, state *syncState) []leftOutCommits {
+func continueLeftOut(state *syncState) []leftOutCommits {
 	heads, graph := state.view()
 	var out []leftOutCommits
 	for i := 1; i < len(state.Chain); i++ {
@@ -772,8 +658,8 @@ func continueLeftOut(cfg *stack.Config, state *syncState) []leftOutCommits {
 		if heads[b] != state.OldHeads[b] || state.Finished[b] != "" {
 			continue
 		}
-		fork, _ := git.ForkPointWith(graph.IsAncestor, heads[b], heads[p], cfg.ParentHeadOf(b))
-		if base := state.ForkPoints[b]; isLater(graph.IsAncestor, fork, base) {
+		fork, base := git.ForkPoint(graph.IsAncestor, heads[b], heads[p]), state.ForkPoints[b]
+		if fork != "" && fork != base && graph.IsAncestor(fork, base) {
 			out = append(out, findLeftOut(b, p, heads, fork, base)...)
 		}
 	}
@@ -827,7 +713,7 @@ func checkContinuable(state *syncState) error {
 			return fmt.Errorf("branch %s no longer exists. Run gx sync again", b)
 		}
 		if lease := state.Leases[b]; contains(state.Pushed, b) && sha != lease {
-			return fmt.Errorf("%s changed since the sync pushed it. Put it back with git branch -f %s %s (or git reset --keep %s on it), or run gx sync again", b, b, lease, lease)
+			return fmt.Errorf("%s changed since the sync pushed it. Put it back with git branch -f -- %s %s (or git reset --keep %s on it), or run gx sync again", b, b, lease, lease)
 		}
 		switch done, ok := state.Finished[b]; {
 		case ok:
@@ -868,8 +754,9 @@ func acceptResolved(state *syncState, i int) error {
 
 // continuePlan describes what gx sync --continue would do, for --dry-run:
 // rebase every branch that isn't on its parent's tip or whose parent is
-// rebased, then push every branch not pushed yet.
-func continuePlan(state *syncState) []string {
+// rebased, leave out the commits in leftOut, then push every branch not pushed
+// yet.
+func continuePlan(state *syncState, leftOut []string) []string {
 	actions := []string{fmt.Sprintf("Would continue sync: %s", strings.Join(state.Chain, " -> ")), ""}
 	moved := map[string]bool{}
 	var push []string
@@ -886,6 +773,7 @@ func continuePlan(state *syncState) []string {
 	if len(moved) == 0 {
 		actions = append(actions, "Every branch already sits on its parent")
 	}
+	actions = append(actions, leftOut...)
 	if len(push) > 0 {
 		actions = append(actions, fmt.Sprintf("Push %s with %s", strings.Join(push, ", "), strings.Join(git.ForcePushArgs(), " ")))
 	}
@@ -952,7 +840,6 @@ func syncStopped(cfg *stack.Config, state *syncState) error {
 	if prev := stoppedSync(); len(prev.unfinishedOutside(state.Chain)) > 0 {
 		ui.PrintWarning(fmt.Sprintf("This replaces the stopped sync of %s: gx sync --continue can't finish that one any more. Run gx sync on it again after this one.", strings.Join(prev.Chain, " -> ")))
 	}
-	state.noteIdentity(cfg)
 	if err := state.save(); err != nil {
 		ui.PrintWarning(fmt.Sprintf("Could not save the sync state (%s). Afterwards, run gx sync again.", err))
 	}
@@ -1112,7 +999,7 @@ func reportUnexpected(state *syncState, err error) {
 	if len(left) > 0 {
 		fmt.Println("  These branches could not be put back; to do it by hand:")
 		for _, b := range left {
-			fmt.Printf("    git branch -f %s %s\n", b, state.restorePoint(b))
+			fmt.Printf("    git branch -f -- %s %s\n", b, state.restorePoint(b))
 		}
 		fmt.Println("  (use git reset --keep <commit> for the branch you are on)")
 	}

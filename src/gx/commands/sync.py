@@ -38,15 +38,11 @@ from gx.utils.git import (
     get_head_branch,
     get_local_branch_heads,
     integrated_remote_tips,
-    is_ancestor,
     is_clean_working_tree,
     local_branch_exists,
     not_an_option,
-    read_reflog,
     rebase_args,
     rebase_in_progress,
-    reflog_continues,
-    reflog_mark,
     run_git,
     run_git_process,
     supports_update_refs,
@@ -56,7 +52,6 @@ from gx.utils.stack import (
     cycle_from,
     get_descendants,
     get_parent_config,
-    get_parent_head_config,
     get_stack_chain,
     load_stack_config,
     save_stack_config,
@@ -92,12 +87,6 @@ class SyncState:
     # left the branch on. For a pushed branch that is the commit pushed,
     # which is also its lease.
     finished: dict[str, str] = field(default_factory=dict)
-    # What a later gx sync must still find before it plans anything from this
-    # state (see _carried_base): the parent_head stack.json had for each branch
-    # it stacks on its parent in parents, and the reflog of every chain branch
-    # (see reflog_mark).
-    parent_heads: dict[str, str] = field(default_factory=dict)
-    reflogs: dict[str, str] = field(default_factory=dict)
     # Set for gx sync --continue. Not saved.
     _resumed: bool = field(default=False, repr=False)
     # The branch heads as this run found them; a failed run puts the branches
@@ -202,7 +191,7 @@ def _save_state(state: SyncState) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {f.name: getattr(state, f.name) for f in fields(state) if f.name != "failed" and not f.name.startswith("_")}
     # Written the same way as the Go version: these are left out when empty.
-    for name in ("stopped_at", "pushed", "finished", "parent_heads", "reflogs"):
+    for name in ("stopped_at", "pushed", "finished"):
         if not data[name]:
             del data[name]
     tmp = path.with_name(path.name + ".tmp")
@@ -220,7 +209,6 @@ _STATE_FIELDS = (
     ("chain", True), ("parents", True), ("old_heads", True), ("fork_points", True),
     ("own_commits", True), ("leases", True), ("original_branch", True), ("original_sha", True),
     ("stopped_at", False), ("pushed", False), ("finished", False),
-    ("parent_heads", False), ("reflogs", False),
 )
 
 
@@ -285,8 +273,6 @@ def _load_state() -> SyncState | None:
             stopped_at=_typed(data.get("stopped_at", ""), str),
             pushed=_str_list(data.get("pushed", [])),
             finished=_map(data.get("finished", {}), str),
-            parent_heads=_map(data.get("parent_heads", {}), str),
-            reflogs=_map(data.get("reflogs", {}), str),
         )
     except _BadState as exc:
         raise GitError(f"can't read {path} (not a sync state: {exc}); delete it and run gx sync again") from exc
@@ -316,35 +302,6 @@ def _unfinished_outside(prev: SyncState | None, chain: list[str]) -> list[str]:
     if prev is None:
         return []
     return [b for b in prev.chain[1:] if b not in prev.finished and b not in chain and local_branch_exists(b)]
-
-
-def forget_stopped_branch(branch: str) -> None:
-    """Make later syncs plan branch, and the branches stacked on it, without the state of a stopped sync.
-
-    nuke, sweep, retarget and stack call it for each branch they delete, move
-    or create. The rest of the state stays for gx sync --continue, which does
-    its own checks.
-    """
-    state = _stopped_sync()
-    if state is None or (branch not in state.parent_heads and branch not in state.reflogs):
-        return
-    state.parent_heads.pop(branch, None)
-    state.reflogs.pop(branch, None)
-    try:
-        _save_state(state)
-    except (GitError, OSError):
-        pass  # Best effort: _carried_base checks the branch itself as well.
-
-
-def _note_identity(config: dict, state: SyncState) -> None:
-    """Record, for a state about to be saved, what stack.json and the reflogs say about its branches now."""
-    state.parent_heads, state.reflogs = {}, {}
-    for i, branch in enumerate(state.chain):
-        if i > 0 and get_parent_config(config, branch) == state.parents[i]:
-            state.parent_heads[branch] = get_parent_head_config(config, branch) or ""
-        mark = reflog_mark(read_reflog(branch))
-        if mark:
-            state.reflogs[branch] = mark
 
 
 def _rebase(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -406,7 +363,7 @@ def _report_unexpected(state: SyncState, problem: str) -> None:
     if left:
         console.print("  These branches could not be put back; to do it by hand:")
         for branch in left:
-            console.print(f"    git branch -f {branch} {state.restore_point(branch)}", markup=False, highlight=False)
+            console.print(f"    git branch -f -- {branch} {state.restore_point(branch)}", markup=False, highlight=False)
         console.print("  (use git reset --keep <commit> for the branch you are on)")
     if keep and state._resumed:
         console.print(f"  The stopped sync is kept: run {RESUME} again, or gx sync to start over.", markup=False)
@@ -757,7 +714,6 @@ def _sync_stopped(config: dict, state: SyncState) -> None:
             f"This replaces the stopped sync of {' -> '.join(prev.chain)}: gx sync --continue can't finish "
             "that one any more. Run gx sync on it again after this one."
         )
-    _note_identity(config, state)
     try:
         _save_state(state)
     except (GitError, OSError) as exc:
@@ -832,7 +788,7 @@ def _check_continuable(state: SyncState) -> str | None:
         lease = state.leases.get(branch, "")
         if branch in state.pushed and sha != lease:
             return (
-                f"{branch} changed since the sync pushed it. Put it back with git branch -f {branch} {lease} "
+                f"{branch} changed since the sync pushed it. Put it back with git branch -f -- {branch} {lease} "
                 f"(or git reset --keep {lease} on it), or run gx sync again."
             )
         if branch in state.finished:
@@ -851,11 +807,12 @@ def _check_continuable(state: SyncState) -> str | None:
     return None
 
 
-def _continue_plan(state: SyncState) -> list[str]:
+def _continue_plan(state: SyncState, left_out: list[str]) -> list[str]:
     """What gx sync --continue would do, for --dry-run.
 
     Every branch that isn't on its parent's tip or whose parent is rebased is
-    rebased, then every branch not pushed yet is pushed.
+    rebased, without the commits in left_out, then every branch not pushed yet
+    is pushed.
     """
     actions = [f"Would continue sync: {' -> '.join(state.chain)}", ""]
     moved: set[str] = set()
@@ -869,84 +826,26 @@ def _continue_plan(state: SyncState) -> list[str]:
             push.append(branch)
     if not moved:
         actions.append("Every branch already sits on its parent")
+    actions += left_out
     if push:
         actions.append(f"Push {', '.join(push)} with {' '.join(force_push_args())}")
     return actions
 
 
 def _stopped_sync() -> SyncState | None:
-    """The saved state of a sync that stopped and is now planned afresh, or None without a readable one."""
+    """The saved state of a sync that stopped, or None without a readable one."""
     try:
         return _load_state()
     except GitError:
         return None
 
 
-def _carried_base(prev: SyncState | None, config: dict, branch: str, parent: str, tip: str) -> str:
-    """The last commit of parent's below branch's own commits that the stopped sync prev knew, or "".
-
-    It is "" unless prev provably still describes branch, now on tip. gx sync
-    then plans branch from stack.json and the parent's tip alone: a commit
-    dropped from the parent that comes back on branch is seen and dropped
-    again, a commit of branch's left out by mistake may be lost.
-
-    All of this must hold:
-
-    - prev synced branch onto the same parent and hadn't finished it (a
-      finished branch has an up-to-date parent_head);
-    - stack.json has the parent and parent_head for branch that it had then;
-    - the reflogs of branch and parent start with what they held then. Git
-      deletes the reflog with the branch and moves it on a rename, so a branch
-      that was deleted and made again, or took over the name, has another one;
-    - branch still contains its own commits as the sync knew them: the commit
-      it was on, with commits on top of the fork point planned for it, or the
-      result of its rebase onto the commit the sync left parent on, as git
-      recorded it in the reflog when the user finished that rebase. A branch
-      reset and built anew contains neither. One that contains both (merged by
-      hand) is ambiguous.
-    """
-    if prev is None or branch not in prev.chain[1:] or branch in prev.finished:
-        return ""
-    if prev.parents[prev.chain.index(branch)] != parent:
-        return ""
-    if branch not in prev.parent_heads or get_parent_config(config, branch) != parent:
-        return ""
-    if (get_parent_head_config(config, branch) or "") != prev.parent_heads[branch]:
-        return ""
-    log = read_reflog(branch)
-    n = reflog_continues(log, prev.reflogs.get(branch, ""))
-    old, fork = prev.old_heads[branch], prev.fork_points[branch]
-    if n == 0 or log[n - 1].sha != old or not reflog_continues(read_reflog(parent), prev.reflogs.get(parent, "")):
-        return ""
-    on_old = old != fork and is_ancestor(fork, old) and is_ancestor(old, tip)
-    onto = prev.finished.get(parent, "")
-    rebased = bool(onto) and any(
-        log[j].finished_rebase(branch, onto) and log[j].sha != onto
-        and is_ancestor(old, log[j - 1].sha) and is_ancestor(log[j].sha, tip)
-        for j in range(n, len(log))
-    )
-    if on_old and not rebased:
-        return fork
-    if rebased and not on_old:
-        return onto
-    return ""
-
-
-def _is_later(graph: CommitGraph, fork: str, base: str) -> bool:
-    """True if base is a later commit than fork on the same line.
-
-    When neither contains the other, fork stands: base then never leaves out
-    anything but the commits between the two.
-    """
-    return bool(fork) and bool(base) and base != fork and graph.is_ancestor(fork, base)
-
-
 @dataclass
 class LeftOut:
-    """Commits a sync leaves out of a branch only because of what a stopped sync saved.
+    """Commits gx sync --continue leaves out of a branch because the user changed its parent.
 
-    A plan without it would keep them. commits holds "<short SHA> <subject>",
-    newest first.
+    The parent is the branch the sync stopped in, and the commits were its own
+    when the sync started. commits holds "<short SHA> <subject>", newest first.
     """
 
     branch: str
@@ -956,26 +855,24 @@ class LeftOut:
 
     def summary(self) -> str:
         n = len(self.commits)
-        return f"{n} commit{'s' if n != 1 else ''} that {self.parent} no longer has"
+        return f"{n} commit{'s' if n != 1 else ''} that {self.parent} changed or dropped"
 
 
 def _find_left_out(branch: str, parent: str, heads: dict[str, str], fork: str, base: str) -> list[LeftOut]:
-    """The commits in fork..base that parent doesn't have; empty when there are none.
+    """The commits in fork..base whose change isn't in parent; empty when there are none.
 
-    Not even rebased or amended: the same patch, or the same author, time and
-    subject.
+    parent contains neither the commit nor one with the same patch. A commit
+    the user amended is listed too. So is every merge: git can't compare those.
     """
-    log = ["log", "--no-show-signature", "--format=%H%x09%an%x09%ae%x09%at%x09%s"]
     tip = heads[parent]
     cherry = run_git(["cherry", tip, base, fork], check=False).split("\n")
     kept = {line[2:] for line in cherry if line.startswith("- ")}
-    in_parent = {line.partition("\t")[2] for line in run_git([*log, f"{base}..{tip}"], check=False).split("\n")}
+    log = run_git(["log", "--no-show-signature", "--format=%H%x09%s", f"{fork}..{base}", f"^{tip}"], check=False)
     commits = []
-    for line in run_git([*log, "--no-merges", f"{fork}..{base}", f"^{tip}"], check=False).split("\n"):
-        sha, tab, stamp = line.partition("\t")
-        if not tab or sha in kept or stamp in in_parent:
-            continue
-        commits.append(f"{sha[:7]} {stamp.split(chr(9), 3)[-1]}")
+    for line in log.split("\n"):
+        sha, tab, subject = line.partition("\t")
+        if tab and sha not in kept:
+            commits.append(f"{sha[:7]} {subject}")
     return [LeftOut(branch, parent, heads[branch], commits)] if commits else []
 
 
@@ -999,17 +896,16 @@ def _print_left_out(left_out: list[LeftOut]) -> None:
         )
 
 
-def _continue_left_out(config: dict, state: SyncState) -> list[LeftOut]:
+def _continue_left_out(state: SyncState) -> list[LeftOut]:
     """What --continue leaves out of the branches the sync hasn't reached because of the fork points it saved."""
     heads, graph = state.view()
     out: list[LeftOut] = []
     for branch, parent in zip(state.chain[1:], state.parents[1:]):
         if heads[branch] != state.old_heads[branch] or branch in state.finished:
             continue
-        parent_head = get_parent_head_config(config, branch) or ""
-        fork, _ = fork_point(heads[branch], heads[parent], parent_head, ancestor=graph.is_ancestor)
+        fork = fork_point(heads[branch], heads[parent], graph.is_ancestor)
         base = state.fork_points[branch]
-        if _is_later(graph, fork, base):
+        if fork and fork != base and graph.is_ancestor(fork, base):
             out += _find_left_out(branch, parent, heads, fork, base)
     return out
 
@@ -1059,13 +955,13 @@ def _continue_sync(dry_run: bool = False, no_fetch: bool = False) -> None:
         raise typer.Exit(1)
     root = state.chain[0]
     problems = _locked_branches(state.chain[1:])
-    left_out = _continue_left_out(config, state)
+    left_out = _continue_left_out(state)
     if dry_run:
         status = check_upstream(root, fetch=False)
         if status["behind"]:
             behind = int(status["behind"])
             problems.append(f"{root} is {behind} commit{'s' if behind != 1 else ''} behind {status['ref']}")
-        actions = [*_continue_plan(state), *_left_out_plan(left_out)]
+        actions = _continue_plan(state, _left_out_plan(left_out))
         if problems:
             actions.append("")
             actions += [f"Would abort: {p}" for p in problems]
@@ -1196,19 +1092,14 @@ def sync(
     state._start = dict(state.old_heads)
     problems: list[str] = []
     _, before = state.view()
-    prev = _stopped_sync()
-    left_out: list[LeftOut] = []
     for i, branch in enumerate(sync_branches, 1):
         parent = parents[i]
-        parent_head = get_parent_head_config(config, branch) or ""
-        fork, _ = fork_point(heads[branch], heads[parent], parent_head, ancestor=before.is_ancestor)
+        # The parent's tip alone decides, whatever parent_head or a stopped
+        # sync's state says: a commit taken off the parent may have been moved
+        # to branch on purpose, so it stays on branch.
+        fork = fork_point(heads[branch], heads[parent], before.is_ancestor)
         if not fork:
             problems.append(f"{branch} and {parent} have no common history")
-        # A stopped sync may know of later commits that were the parent's.
-        base = _carried_base(prev, config, branch, parent, heads[branch])
-        if _is_later(before, fork, base):
-            left_out += _find_left_out(branch, parent, heads, fork, base)
-            fork = base
         state.fork_points[branch] = fork
         state.own_commits[branch] = before.count_new(fork, heads[branch])
     problems += _locked_branches(sync_branches)
@@ -1224,7 +1115,6 @@ def sync(
         ]
         for i, branch in enumerate(sync_branches, 1):
             actions.append(f"Rebase {branch} onto {parents[i]}")
-        actions += _left_out_plan(left_out)
         actions.append(f"Push {', '.join(sync_branches)} with {' '.join(force_push_args())}")
         # Dry run never touches the network: compare against the last-known remote ref.
         status = check_upstream(root, fetch=False)
@@ -1252,7 +1142,6 @@ def sync(
             print_info("Cancelled.")
             raise typer.Exit(0)
 
-    _print_left_out(left_out)
     # Before rewriting anything, note which remote tips each branch already contains.
     state.leases = integrated_remote_tips(heads, sync_branches)
     # A saved state of an earlier stopped sync stays until this run has

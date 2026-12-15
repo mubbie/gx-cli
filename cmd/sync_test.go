@@ -587,34 +587,11 @@ func stopInBAfterPushingA(t *testing.T) string {
 	write("cf.txt", "resolved\n")
 	gitT(t, work, "add", "cf.txt")
 	gitT(t, work, "rebase", "--continue")
-	gitT(t, work, "checkout", "--quiet", "A")
-	gitT(t, work, "reset", "--quiet", "--hard", "HEAD~1")
 	return work
 }
 
-// After a second stop in B, which saved only A's new tip, an aborted rebase
-// and a third gx sync put a2, dropped from A, back into B and force-pushed
-// it.
-func TestSyncAgainAfterTwoStopsKeepsADroppedParentCommit(t *testing.T) {
-	work := stopInBAfterPushingA(t)
-	pushedB := gitT(t, work, "ls-remote", "origin", "refs/heads/B")
-	for range 2 {
-		if err := runGx(t, work, "sync", "--no-fetch"); err == nil {
-			t.Fatalf("expected B to conflict again; B is %s", subjects(t, work, "main..B"))
-		}
-		if got := gitT(t, work, "diff", "--name-only", "--diff-filter=U"); got != "a2.txt" {
-			t.Fatalf("conflicts in %q", got)
-		}
-		gitT(t, work, "rebase", "--abort")
-	}
-	if got := gitT(t, work, "ls-remote", "origin", "refs/heads/B"); got != pushedB {
-		t.Fatalf("B was pushed: %s", got)
-	}
-}
-
 // A fresh gx sync deleted the stopped sync's state before it started, then
-// failed with "Nothing was changed.": --continue was gone, and the next sync
-// pushed a2 again.
+// failed with "Nothing was changed.": --continue was gone.
 func TestSyncThatChangesNothingKeepsAStoppedSync(t *testing.T) {
 	work := stopInBAfterPushingA(t)
 	statePath := filepath.Join(work, ".git", "gx", "sync_state.json")
@@ -634,11 +611,8 @@ func TestSyncThatChangesNothingKeepsAStoppedSync(t *testing.T) {
 	if now, _ := os.ReadFile(statePath); string(now) != string(saved) {
 		t.Fatalf("the saved state changed:\n%s", now)
 	}
-	if err := runGx(t, work, "sync", "--no-fetch"); err == nil {
-		t.Fatalf("expected B to conflict; B is %s", subjects(t, work, "main..B"))
-	}
-	if got := gitT(t, work, "diff", "--name-only", "--diff-filter=U"); got != "a2.txt" {
-		t.Fatalf("conflicts in %q", got)
+	if err := runGx(t, work, "sync", "--continue", "--no-fetch"); err != nil {
+		t.Fatalf("--continue: %v", err)
 	}
 }
 
@@ -675,9 +649,8 @@ func stopIn(t *testing.T, at string) (work, origin string) {
 	return work, origin
 }
 
-// The state a stopped sync saved outlived the sync, and a later plain gx sync
-// used it for branches it no longer described: a2, moved from A into another
-// branch, was force-pushed away.
+// A later plain gx sync took a2, moved from A into another branch, for a
+// commit of A's, and force-pushed it away.
 func TestSyncKeepsACommitMovedOutOfABranchAfterAStop(t *testing.T) {
 	shortenA := func(t *testing.T, work string) {
 		gitT(t, work, "checkout", "--quiet", "A")
@@ -708,6 +681,13 @@ func TestSyncKeepsACommitMovedOutOfABranchAfterAStop(t *testing.T) {
 			gx(t, work, "retarget", "A2", "A")
 			gitT(t, work, "checkout", "--quiet", "A2")
 		}, []string{"sync", "--no-fetch"}},
+		"moved to the child": {"B", "B", func(t *testing.T, work string) {
+			writeFileT(t, work, "cf.txt", "resolved\n")
+			gitT(t, work, "add", "cf.txt")
+			gitT(t, work, "rebase", "--continue")
+			gitT(t, work, "push", "--quiet", "--force", "origin", "B")
+			shortenA(t, work)
+		}, []string{"sync", "--no-fetch", "main", "A", "B"}},
 		"recreated": {"A", "B", func(t *testing.T, work string) {
 			abandon(t, work)
 			gitT(t, work, "checkout", "--quiet", "-b", "B", "A")
@@ -734,24 +714,5 @@ func TestSyncKeepsACommitMovedOutOfABranchAfterAStop(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// Of two commits where neither contains the other (the branch merged both),
-// the plan made without the stopped sync stands, whichever way round they are.
-func TestIsLaterNeedsOneLine(t *testing.T) {
-	// base -> x, base -> y
-	above := map[string]bool{"base x": true, "base y": true}
-	isAncestor := func(a, b string) bool { return a == b || above[a+" "+b] }
-	for _, c := range []struct {
-		fork, base string
-		want       bool
-	}{
-		{"base", "x", true}, {"x", "base", false}, {"x", "y", false}, {"y", "x", false},
-		{"x", "x", false}, {"", "x", false}, {"x", "", false},
-	} {
-		if got := isLater(isAncestor, c.fork, c.base); got != c.want {
-			t.Errorf("isLater(%q, %q) = %v, want %v", c.fork, c.base, got, c.want)
-		}
 	}
 }

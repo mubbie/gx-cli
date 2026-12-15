@@ -52,42 +52,16 @@ func Integrated(upstream, tip string) bool {
 	return err == nil && strings.HasPrefix(out, "-")
 }
 
-// ForkPoint returns the commit after which branch's own commits start, given
-// the tip its parent had before anything was rebased and the parent_head gx
-// recorded when the branch was last stacked, synced or retargeted.
-//
-// Both candidates count only if the branch still contains them, and the
-// newer one wins: parent_head is newer when the parent was reset or when
-// nuke or sweep re-parented the branch after its parent's work landed, the
-// parent's tip is newer once the branch has picked up later parent commits.
-// exact is false when the branch contains neither (the parent was amended
-// or rebased and nothing was recorded); the result is then the merge base
-// with the parent, or "" if that is unknown too.
-func ForkPoint(branchTip, oldParentTip, parentHead string) (fork string, exact bool) {
-	return ForkPointWith(IsAncestor, branchTip, oldParentTip, parentHead)
-}
-
-// ForkPointWith is ForkPoint with the ancestry check supplied, such as a
-// Graph's IsAncestor.
-func ForkPointWith(isAncestor func(a, b string) bool, branchTip, oldParentTip, parentHead string) (fork string, exact bool) {
-	tipOK := isAncestor(oldParentTip, branchTip)
-	headOK := parentHead != "" && parentHead != oldParentTip && isAncestor(parentHead, branchTip)
-	switch {
-	case tipOK && headOK:
-		if isAncestor(parentHead, oldParentTip) {
-			return oldParentTip, true
-		}
-		return parentHead, true
-	case tipOK:
-		return oldParentTip, true
-	case headOK:
-		return parentHead, true
+// ForkPoint returns the commit after which a branch's own commits start: its
+// parent's tip if the branch contains it, otherwise the merge base of the two,
+// or "" when they have no common history. isAncestor is IsAncestor, or a
+// Graph's.
+func ForkPoint(isAncestor func(a, b string) bool, branchTip, parentTip string) string {
+	if isAncestor(parentTip, branchTip) {
+		return parentTip
 	}
-	if oldParentTip == "" {
-		return "", false
-	}
-	mb, _ := MergeBase(branchTip, oldParentTip)
-	return mb, false
+	mb, _ := MergeBase(branchTip, parentTip)
+	return mb
 }
 
 // WorktreeBranches maps each branch checked out in a worktree other than the

@@ -9,7 +9,7 @@ from typing import Optional
 import typer
 from rich.markup import escape
 
-from gx.commands.sync import _handle_rebase_failure, forget_stopped_branch
+from gx.commands.sync import _handle_rebase_failure, _trunk_names
 from gx.utils.display import (
     confirm_action,
     console,
@@ -25,13 +25,12 @@ from gx.utils.git import (
     count_commits,
     ensure_git_repo,
     force_push_branches,
-    fork_point,
     get_current_branch,
     get_local_branch_heads,
+    integrated,
     integrated_remote_tips,
     is_ancestor,
     is_clean_working_tree,
-    read_reflog,
     rebase_args,
     rebase_in_progress,
     run_git,
@@ -42,8 +41,8 @@ from gx.utils.stack import (
     get_descendants,
     get_parent,
     get_parent_head,
+    load_stack_config,
     record_relationship,
-    update_parent_head,
 )
 
 
@@ -88,7 +87,8 @@ def retarget(
         raise typer.Exit(1)
 
     old_parent = get_parent(branch) or ""
-    fork, base, base_name = _plan(branch, new_target, old_parent, get_parent_head(branch) or "")
+    trunk = new_target in _trunk_names(load_stack_config())
+    fork, base, base_name = _plan(branch, new_target, old_parent, get_parent_head(branch) or "", trunk)
     if old_parent == new_target and fork == base:
         print_info(f"{branch} is already based on {new_target}. Nothing to do.")
         raise typer.Exit(0)
@@ -152,7 +152,7 @@ def retarget(
     own = count_commits(fork, old_head)
     if not is_ancestor(base, tip) or count_commits(base, tip) > own:
         print_error(f"{branch} did not end up on {base_name} with only its own {own} commits. Nothing was pushed.")
-        console.print(f"  To put it back: git branch -f {branch} {old_head}", markup=False, highlight=False)
+        console.print(f"  To put it back: git reset --keep {old_head}", markup=False, highlight=False)
         raise typer.Exit(1)
 
     push_error = force_push_branches([branch], expect=leases).get(branch)
@@ -161,10 +161,11 @@ def retarget(
     else:
         print_error(f"Rebased but failed to push: {push_error}")
 
-    forget_stopped_branch(branch)
-    # The branch now sits on base, which may be origin/<target>.
+    # parent_head is the local target's tip, even when the branch went onto a
+    # newer origin/<target>: the local one may lack commits because the user
+    # moved them to the branch, and gx retarget would drop them later if they
+    # counted as the target's.
     record_relationship(branch, new_target)
-    update_parent_head(branch, base)
     console.print(f"  Stack config updated: {branch} -> {new_target} (was: {shown_parent})", markup=False)
 
     gh = shutil.which("gh")
@@ -190,14 +191,20 @@ def retarget(
         raise typer.Exit(1)
 
 
-def _plan(branch: str, target: str, old_parent: str, parent_head: str) -> tuple[str, str, str]:
+def _plan(branch: str, target: str, old_parent: str, parent_head: str, trunk: bool) -> tuple[str, str, str]:
     """Return (fork point, base SHA, base name) for retargeting branch onto target.
 
-    The branch's own commits are those after its fork point from old_parent
-    (see fork_point). When the branch no longer contains anything of its old
-    parent but already sits on the target (a retarget that stopped on a
-    conflict and was finished by hand), the fork point is the target itself,
-    so nothing is replayed twice.
+    The branch's own commits are those after its old parent's tip or the
+    recorded parent_head, whichever the branch still contains and is newer.
+    When the branch no longer contains either but already sits on the target
+    (a retarget that stopped on a conflict and was finished by hand), the fork
+    point is the target itself, so nothing is replayed twice.
+
+    When the target already is the branch's parent, there is nothing to do
+    unless it is a trunk the parent_head has landed in: nuke or sweep moved
+    the branch there after its parent was merged, or the trunk moved on. Any
+    other parent may have lost commits below parent_head that the branch is to
+    keep.
     """
     base_name, base_ref = _retarget_base(target)
     base = run_git(["rev-parse", "--verify", "-q", base_ref], check=False)
@@ -205,9 +212,18 @@ def _plan(branch: str, target: str, old_parent: str, parent_head: str) -> tuple[
     old_parent_tip = (
         run_git(["rev-parse", "--verify", "-q", f"refs/heads/{old_parent}"], check=False) if old_parent else ""
     )
-    fork, exact = fork_point(tip, old_parent_tip, parent_head)
-    if not exact and is_ancestor(base, tip):
+    tip_ok, head_ok = is_ancestor(old_parent_tip, tip), is_ancestor(parent_head, tip)
+    fork = ""
+    if old_parent == target:
+        fork = parent_head if trunk and head_ok and integrated(base, parent_head) else base
+    elif head_ok and not (tip_ok and is_ancestor(parent_head, old_parent_tip)):
+        fork = parent_head
+    elif tip_ok:
+        fork = old_parent_tip
+    elif is_ancestor(base, tip):
         fork = base
+    elif old_parent_tip:
+        fork = run_git(["merge-base", tip, old_parent_tip], check=False)
     if not fork:
         fork = run_git(["merge-base", tip, base], check=False)
         if not fork:
@@ -218,25 +234,7 @@ def _plan(branch: str, target: str, old_parent: str, parent_head: str) -> tuple[
 
 
 def _retarget_base(target: str) -> tuple[str, str]:
-    """What to rebase onto when retargeting, as (name to show, full ref).
-
-    origin/<target> when the local branch has nothing the remote lacks (so a
-    stale local trunk is not used), otherwise the local branch, so unpushed
-    commits of a stacked parent are kept. The local branch is also used when
-    the user took commits off it and hasn't pushed that yet: onto
-    origin/<target>, a commit moved from target to the branch would count as
-    target's, and the next sync or retarget would drop it.
-    """
-    local, remote = f"refs/heads/{target}", f"refs/remotes/origin/{target}"
-    if branch_exists(target, remote=True) and is_ancestor(local, remote) and not _shortened(target, local, remote):
-        return f"origin/{target}", remote
-    return target, local
-
-
-def _shortened(target: str, local: str, remote: str) -> bool:
-    """True if target, now behind remote, once held a commit that it lacks and remote has: the user reset it.
-
-    A branch that is only out of date never had those.
-    """
-    ahead = set(run_git(["rev-list", f"{local}..{remote}"], check=False).split())
-    return bool(ahead) and any(e.sha in ahead for e in read_reflog(target))
+    """What to rebase onto, as (name to show, full ref): origin/<target> when there is one, else the local branch."""
+    if branch_exists(target, remote=True):
+        return f"origin/{target}", f"refs/remotes/origin/{target}"
+    return target, f"refs/heads/{target}"

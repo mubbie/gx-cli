@@ -53,7 +53,6 @@ func runStack(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	forgetStoppedBranch(newBranch)
 	if err := stack.RecordRelationship(newBranch, parentBranch); err != nil {
 		ui.PrintWarning(fmt.Sprintf("Branch created but failed to save relationship: %s", err))
 		return nil

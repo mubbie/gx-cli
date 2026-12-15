@@ -57,44 +57,30 @@ func TestIntegratedRecognisesHowWorkLands(t *testing.T) {
 	}
 }
 
-func TestForkPointPrefersTheNewerValidCandidate(t *testing.T) {
+func TestForkPointIsTheParentOrTheMergeBase(t *testing.T) {
 	dir := setupTestRepo(t)
 	chdir(t, dir)
 	gitIn(t, dir, "checkout", "-q", "-b", "A")
 	a1 := commitFile(t, dir, "a1.txt", "a1\n")
 	gitIn(t, dir, "checkout", "-q", "-b", "B")
 	b1 := commitFile(t, dir, "b1.txt", "b1\n")
-
-	// Parent tip and recorded parent_head agree.
-	if fork, exact := ForkPoint(b1, a1, a1); fork != a1 || !exact {
-		t.Fatalf("got %s %v, want %s true", fork, exact, a1)
+	if fork := ForkPoint(IsAncestor, b1, a1); fork != a1 {
+		t.Fatalf("got %s, want %s", fork, a1)
 	}
 
-	// A gained a commit B doesn't have: the recorded parent_head still holds.
+	// A gained a commit B doesn't have.
 	gitIn(t, dir, "checkout", "-q", "A")
 	a2 := commitFile(t, dir, "a2.txt", "a2\n")
-	if fork, exact := ForkPoint(b1, a2, a1); fork != a1 || !exact {
-		t.Fatalf("new parent commit: got %s %v, want %s true", fork, exact, a1)
+	if fork := ForkPoint(IsAncestor, b1, a2); fork != a1 {
+		t.Fatalf("new parent commit: got %s, want %s", fork, a1)
 	}
 
-	// A was amended and nothing was recorded: fall back to the merge base.
+	// A was amended: its old commit counts as B's.
 	gitIn(t, dir, "reset", "-q", "--hard", "main")
 	amended := commitFile(t, dir, "a1.txt", "a1 amended\n")
 	main := strings.TrimSpace(gitIn(t, dir, "rev-parse", "main"))
-	if fork, exact := ForkPoint(b1, amended, ""); fork != main || exact {
-		t.Fatalf("amended parent: got %s %v, want %s false", fork, exact, main)
-	}
-	// With parent_head recorded, the amend doesn't matter.
-	if fork, exact := ForkPoint(b1, amended, a1); fork != a1 || !exact {
-		t.Fatalf("amended parent with parent_head: got %s %v", fork, exact)
-	}
-
-	// B picked up a later parent commit: the parent tip is newer.
-	gitIn(t, dir, "checkout", "-q", "B")
-	gitIn(t, dir, "reset", "-q", "--hard", a2)
-	b2 := commitFile(t, dir, "b2.txt", "b2\n")
-	if fork, exact := ForkPoint(b2, a2, a1); fork != a2 || !exact {
-		t.Fatalf("later parent commit: got %s %v, want %s true", fork, exact, a2)
+	if fork := ForkPoint(IsAncestor, b1, amended); fork != main {
+		t.Fatalf("amended parent: got %s, want %s", fork, main)
 	}
 }
 

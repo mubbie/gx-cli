@@ -8,7 +8,6 @@ from typing import Optional
 import typer
 from rich.markup import escape
 
-from gx.commands.sync import forget_stopped_branch
 from gx.utils.display import (
     confirm_action,
     console,
@@ -291,7 +290,6 @@ def nuke(
                 flag = "-d" if info["merged"] else "-D"
                 run_git(["branch", flag, "--", name])
                 print_success(f"Deleted local branch {name}")
-                forget_stopped_branch(name)
             except GitError as e:
                 # Keep the remote copy and the stack entry: the branch still exists.
                 print_error(f"Failed to delete local branch {name}: {e}")
@@ -355,7 +353,6 @@ def _nuke_orphans(dry_run: bool, yes: bool) -> None:
             failed = True
             continue
         print_success(f"Deleted {orphan.name}")
-        forget_stopped_branch(orphan.name)
         remove_branch(orphan.name)
     if failed:
         raise typer.Exit(1)

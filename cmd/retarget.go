@@ -3,7 +3,6 @@ package cmd
 import (
 	"fmt"
 	"os/exec"
-	"strings"
 
 	"github.com/mubbie/gx-cli/internal/git"
 	"github.com/mubbie/gx-cli/internal/stack"
@@ -69,7 +68,7 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 
 	dryRun, _ := cmd.Flags().GetBool("dry-run")
 	oldParent := cfg.ParentOf(branch)
-	plan, ok := planRetarget(branch, newTarget, oldParent, cfg.ParentHeadOf(branch))
+	plan, ok := planRetarget(branch, newTarget, oldParent, cfg.ParentHeadOf(branch), trunkNames(cfg)[newTarget])
 	if !ok {
 		return nil
 	}
@@ -139,7 +138,7 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 	own := git.CountCommits(plan.fork, oldHead)
 	if !git.IsAncestor(base, tip) || git.CountCommits(base, tip) > own {
 		ui.PrintError(fmt.Sprintf("%s did not end up on %s with only its own %d commits. Nothing was pushed.", branch, baseName, own))
-		fmt.Printf("  To put it back: git branch -f %s %s\n", branch, oldHead)
+		fmt.Printf("  To put it back: git reset --keep %s\n", oldHead)
 		return nil
 	}
 
@@ -149,13 +148,14 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 		ui.PrintSuccess(fmt.Sprintf("Rebased and pushed %s", branch))
 	}
 
-	forgetStoppedBranch(branch)
-	// The branch now sits on base, which may be origin/<target>.
+	// parent_head is the local target's tip, even when the branch went onto a
+	// newer origin/<target>: the local one may lack commits because the user
+	// moved them to the branch, and gx retarget would drop them later if they
+	// counted as the target's.
 	if err := stack.RecordRelationship(branch, newTarget); err != nil {
 		ui.PrintError(fmt.Sprintf("Failed to update stack config: %s", err))
 		return nil
 	}
-	stack.UpdateParentHead(branch, base)
 	fmt.Printf("  Stack config updated: %s -> %s (was: %s)\n", branch, newTarget, shownParent)
 
 	// Try auto-retarget PR via gh
@@ -175,11 +175,16 @@ type retargetPlan struct {
 }
 
 // planRetarget works out which commits of branch are its own: those after
-// its fork point from oldParent (see git.ForkPoint). When the branch no
-// longer contains anything of its old parent but already sits on the target
-// (a retarget that stopped on a conflict and was finished by hand), the fork
-// point is the target itself, so nothing is replayed twice.
-func planRetarget(branch, target, oldParent, parentHead string) (retargetPlan, bool) {
+// its old parent's tip or the recorded parent_head, whichever the branch still
+// contains and is newer. When the branch no longer contains either but already
+// sits on the target (a retarget that stopped on a conflict and was finished
+// by hand), the fork point is the target itself, so nothing is replayed twice.
+//
+// When the target already is the branch's parent, there is nothing to do
+// unless it is a trunk the parent_head has landed in: nuke or sweep moved the
+// branch there after its parent was merged, or the trunk moved on. Any other
+// parent may have lost commits below parent_head that the branch is to keep.
+func planRetarget(branch, target, oldParent, parentHead string, trunk bool) (retargetPlan, bool) {
 	var baseRef string
 	p := retargetPlan{}
 	p.baseName, baseRef = retargetBase(target)
@@ -189,54 +194,40 @@ func planRetarget(branch, target, oldParent, parentHead string) (retargetPlan, b
 	if oldParent != "" {
 		oldParentTip = git.RunUnchecked("rev-parse", "--verify", "-q", "refs/heads/"+oldParent)
 	}
-	fork, exact := git.ForkPoint(tip, oldParentTip, parentHead)
-	if !exact && git.IsAncestor(p.base, tip) {
-		fork, exact = p.base, true
+	tipOK, headOK := git.IsAncestor(oldParentTip, tip), git.IsAncestor(parentHead, tip)
+	switch {
+	case oldParent == target:
+		p.fork = p.base
+		if trunk && headOK && git.Integrated(p.base, parentHead) {
+			p.fork = parentHead
+		}
+	case headOK && !(tipOK && git.IsAncestor(parentHead, oldParentTip)):
+		p.fork = parentHead
+	case tipOK:
+		p.fork = oldParentTip
+	case git.IsAncestor(p.base, tip):
+		p.fork = p.base
+	case oldParentTip != "":
+		p.fork, _ = git.MergeBase(tip, oldParentTip)
 	}
-	if fork == "" {
+	if p.fork == "" {
 		mb, err := git.MergeBase(tip, p.base)
 		if err != nil {
 			ui.PrintError(fmt.Sprintf("Cannot determine old parent for %s.", branch))
 			return p, false
 		}
 		ui.PrintWarning(fmt.Sprintf("No saved parent for %s. Using merge-base.", branch))
-		fork = mb
+		p.fork = mb
 	}
-	p.fork = fork
 	return p, true
 }
 
-// retargetBase picks what to rebase onto: origin/<target> when the local
-// branch has nothing the remote lacks (so a stale local trunk is not used),
-// otherwise the local branch, so unpushed commits of a stacked parent are kept.
-// The local branch is also used when the user took commits off it and hasn't
-// pushed that yet: onto origin/<target>, a commit moved from target to the
-// branch would count as target's, and the next sync or retarget would drop it.
-// It returns the name to show and the full ref to use.
+// retargetBase picks what to rebase onto: origin/<target> when there is one,
+// otherwise the local branch. It returns the name to show and the full ref to
+// use.
 func retargetBase(target string) (name, ref string) {
-	local := "refs/heads/" + target
-	remote := "refs/remotes/origin/" + target
-	if git.RemoteBranchExists(target) && git.IsAncestor(local, remote) && !shortened(target, local, remote) {
-		return "origin/" + target, remote
+	if git.RemoteBranchExists(target) {
+		return "origin/" + target, "refs/remotes/origin/" + target
 	}
-	return target, local
-}
-
-// shortened reports whether target, now behind remote, once held a commit
-// that it lacks and remote has: the user reset it. A branch that is only out
-// of date never had those.
-func shortened(target, local, remote string) bool {
-	ahead := map[string]bool{}
-	for _, sha := range strings.Fields(git.RunUnchecked("rev-list", local+".."+remote)) {
-		ahead[sha] = true
-	}
-	if len(ahead) == 0 {
-		return false
-	}
-	for _, e := range git.Reflog(target) {
-		if ahead[e.SHA] {
-			return true
-		}
-	}
-	return false
+	return target, "refs/heads/" + target
 }

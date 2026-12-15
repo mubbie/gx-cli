@@ -418,29 +418,10 @@ def _stop_in_b_after_pushing_a(repo):
     git(repo, "rebase", "--continue")
 
 
-def test_sync_again_after_two_stops_keeps_a_dropped_parent_commit(repo):
-    # After a second stop in B, which saved only A's new tip, an aborted
-    # rebase and a third gx sync put a2, dropped from A, back into B and
-    # force-pushed it.
-    _stop_in_b_after_pushing_a(repo)
-    git(repo, "checkout", "-q", "A")
-    git(repo, "reset", "-q", "--hard", "HEAD~1")
-    pushed_b = git(repo, "ls-remote", "origin", "refs/heads/B")
-    for _ in range(2):
-        result = runner.invoke(app, ["sync", "--no-fetch"])
-        assert result.exit_code == 1 and "Sync stopped at B." in result.output, result.output
-        assert git(repo, "diff", "--name-only", "--diff-filter=U") == "a2.txt"
-        git(repo, "rebase", "--abort")
-    assert git(repo, "ls-remote", "origin", "refs/heads/B") == pushed_b
-
-
 def test_sync_that_changes_nothing_keeps_a_stopped_sync(repo):
     # A fresh gx sync deleted the stopped sync's state before it started, then
-    # failed with "Nothing was changed."; the next sync then planned B from
-    # the parent_head recorded before the first one and pushed a2 again.
+    # failed with "Nothing was changed.", so --continue was gone.
     _stop_in_b_after_pushing_a(repo)
-    git(repo, "checkout", "-q", "A")
-    git(repo, "reset", "-q", "--hard", "HEAD~1")
     state = repo / ".git" / "gx" / "sync_state.json"
     saved = state.read_text()
     (repo / ".git" / "index.lock").write_text("")
@@ -448,6 +429,5 @@ def test_sync_that_changes_nothing_keeps_a_stopped_sync(repo):
     (repo / ".git" / "index.lock").unlink()
     assert result.exit_code == 1 and "Nothing was changed." in result.output, result.output
     assert state.read_text() == saved
-    result = runner.invoke(app, ["sync", "--no-fetch"])
-    assert result.exit_code == 1 and "Sync stopped at B." in result.output, result.output
-    assert git(repo, "diff", "--name-only", "--diff-filter=U") == "a2.txt"
+    result = runner.invoke(app, ["sync", "--continue", "--no-fetch"])
+    assert result.exit_code == 0 and "Stack sync complete." in result.output, result.output

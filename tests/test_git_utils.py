@@ -117,18 +117,18 @@ def test_integrated_recognises_squash_merges(git_repo):
     assert gitmod.integrated("main", a_tip, cwd=repo)
 
 
-def test_fork_point_survives_an_amended_parent(git_repo):
-    repo = str(git_repo)
+def test_fork_point_is_the_parent_or_the_merge_base(git_repo, monkeypatch):
+    monkeypatch.chdir(git_repo)
     _git(["checkout", "-q", "-b", "A"], git_repo)
     a1 = _commit(git_repo, "a1.txt", "a1\n")
     _git(["checkout", "-q", "-b", "B"], git_repo)
     b1 = _commit(git_repo, "b1.txt", "b1\n")
+    assert gitmod.fork_point(b1, a1, gitmod.is_ancestor) == a1
     _git(["checkout", "-q", "A"], git_repo)
     _git(["commit", "-q", "--amend", "-m", "a1 amended"], git_repo)
     amended = _git(["rev-parse", "A"], git_repo).stdout.strip()
     main = _git(["rev-parse", "main"], git_repo).stdout.strip()
-    assert gitmod.fork_point(b1, amended, a1, cwd=repo) == (a1, True)
-    assert gitmod.fork_point(b1, amended, "", cwd=repo) == (main, False)
+    assert gitmod.fork_point(b1, amended, gitmod.is_ancestor) == main
 
 
 def test_commit_graph_agrees_with_git(git_repo):

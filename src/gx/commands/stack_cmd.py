@@ -6,7 +6,6 @@ from typing import Optional
 
 import typer
 
-from gx.commands.sync import forget_stopped_branch
 from gx.utils.display import (
     console,
     print_error,
@@ -159,7 +158,6 @@ def stack(
         raise typer.Exit(1)
 
     # Record the relationship
-    forget_stopped_branch(new_branch)
     record_relationship(new_branch, parent)
 
     console.print()

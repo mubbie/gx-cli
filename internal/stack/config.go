@@ -148,19 +148,6 @@ func RecordRelationship(child, parent string) error {
 	return cfg.Save()
 }
 
-// UpdateParentHead updates the stored parent HEAD for a branch.
-func UpdateParentHead(child, newHead string) error {
-	cfg, err := Load()
-	if err != nil {
-		return err
-	}
-	if meta, ok := cfg.Branches[child]; ok {
-		meta.ParentHead = newHead
-		return cfg.Save()
-	}
-	return nil
-}
-
 // ParentOf returns the parent from an already-loaded config.
 func (c *Config) ParentOf(branch string) string {
 	if meta, ok := c.Branches[branch]; ok {

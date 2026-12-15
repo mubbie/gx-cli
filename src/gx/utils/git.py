@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
-import re
 import subprocess
 from datetime import datetime, timezone
-from typing import Callable, NamedTuple
+from typing import Callable
 
 
 class GitError(Exception):
@@ -546,94 +544,16 @@ class CommitGraph:
         return n
 
 
-def fork_point(
-    branch_tip: str,
-    old_parent_tip: str,
-    parent_head: str,
-    cwd: str | None = None,
-    ancestor: Callable[[str, str], bool] | None = None,
-) -> tuple[str, bool]:
+def fork_point(branch_tip: str, parent_tip: str, ancestor: Callable[[str, str], bool]) -> str:
     """The commit after which a branch's own commits start.
 
-    Takes the tip its parent had before anything was rebased and the
-    parent_head gx recorded when the branch was last stacked, synced or
-    retargeted. Both candidates count only if the branch still contains them,
-    and the newer one wins: parent_head is newer when the parent was reset or
-    when nuke or sweep re-parented the branch after its parent's work landed,
-    the parent's tip is newer once the branch has picked up later parent
-    commits. Returns (commit, exact); exact is False when the branch contains
-    neither (the parent was amended or rebased and nothing was recorded), and
-    the commit is then the merge base with the parent, or "" if that is
-    unknown too. ancestor replaces the ancestry check, e.g. with a
-    CommitGraph's is_ancestor.
+    That is its parent's tip if the branch contains it, otherwise the merge
+    base of the two, or "" when they have no common history. ancestor is
+    is_ancestor, or a CommitGraph's.
     """
-    def anc(a: str, b: str) -> bool:
-        return ancestor(a, b) if ancestor is not None else is_ancestor(a, b, cwd=cwd)
-
-    tip_ok = anc(old_parent_tip, branch_tip)
-    head_ok = bool(parent_head) and parent_head != old_parent_tip and anc(parent_head, branch_tip)
-    if tip_ok and head_ok:
-        return (old_parent_tip if anc(parent_head, old_parent_tip) else parent_head), True
-    if tip_ok:
-        return old_parent_tip, True
-    if head_ok:
-        return parent_head, True
-    if not old_parent_tip:
-        return "", False
-    return run_git(["merge-base", branch_tip, old_parent_tip], cwd=cwd, check=False), False
-
-
-class ReflogEntry(NamedTuple):
-    """One move of a branch: the commit it was put on, and the time and message git recorded for it."""
-
-    sha: str
-    time: str
-    message: str
-
-    def finished_rebase(self, branch: str, onto: str) -> bool:
-        """True if the entry is git finishing a rebase of branch onto the commit onto.
-
-        Git words it "rebase (finish): refs/heads/B onto <commit>", older
-        versions "rebase finished: ...".
-        """
-        return "finish" in self.message and self.message.endswith(f": refs/heads/{branch} onto {onto}")
-
-
-def read_reflog(branch: str, cwd: str | None = None) -> list[ReflogEntry]:
-    """The recorded moves of a local branch, oldest first; empty when git keeps no reflog for it."""
-    # %gd with a date format holds the time instead of a number that changes
-    # with every move.
-    out = run_git(
-        ["log", "-g", "--no-show-signature", "--date=raw", "--format=%H%x09%gd%x09%gs", f"refs/heads/{branch}", "--"],
-        cwd=cwd, check=False,
-    )
-    log = []
-    for line in reversed(out.split("\n") if out else []):
-        parts = line.split("\t", 2)
-        if len(parts) < 2:
-            return []
-        when = parts[1][parts[1].rfind("@{") + 1:]
-        log.append(ReflogEntry(parts[0], when, parts[2] if len(parts) == 3 else ""))
-    return log
-
-
-def reflog_mark(log: list[ReflogEntry]) -> str:
-    """Identify a reflog as it is now by its number of entries and a hash of them, or "" for an empty one."""
-    if not log:
-        return ""
-    data = "".join(f"{e.sha}\t{e.time}\t{e.message}\n" for e in log)
-    return f"{len(log)}:{hashlib.sha256(data.encode('utf-8')).hexdigest()}"
-
-
-def reflog_continues(log: list[ReflogEntry], mark: str) -> int:
-    """How many entries log had when mark was taken, if it still starts with exactly those, else 0.
-
-    It is 0 when the branch was deleted and made again, another one was
-    renamed to its name, or git expired old entries.
-    """
-    count = mark.partition(":")[0]
-    n = int(count) if re.fullmatch(r"[0-9]{1,9}", count) else 0
-    return n if 0 < n <= len(log) and reflog_mark(log[:n]) == mark else 0
+    if ancestor(parent_tip, branch_tip):
+        return parent_tip
+    return run_git(["merge-base", branch_tip, parent_tip], check=False)
 
 
 def worktree_branches(cwd: str | None = None) -> dict[str, str]:
