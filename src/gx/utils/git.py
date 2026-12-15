@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import subprocess
 from datetime import datetime, timezone
-from typing import Callable
+from typing import Callable, NamedTuple
 
 
 class GitError(Exception):
@@ -579,6 +581,59 @@ def fork_point(
     if not old_parent_tip:
         return "", False
     return run_git(["merge-base", branch_tip, old_parent_tip], cwd=cwd, check=False), False
+
+
+class ReflogEntry(NamedTuple):
+    """One move of a branch: the commit it was put on, and the time and message git recorded for it."""
+
+    sha: str
+    time: str
+    message: str
+
+    def finished_rebase(self, branch: str, onto: str) -> bool:
+        """True if the entry is git finishing a rebase of branch onto the commit onto.
+
+        Git words it "rebase (finish): refs/heads/B onto <commit>", older
+        versions "rebase finished: ...".
+        """
+        return "finish" in self.message and self.message.endswith(f": refs/heads/{branch} onto {onto}")
+
+
+def read_reflog(branch: str, cwd: str | None = None) -> list[ReflogEntry]:
+    """The recorded moves of a local branch, oldest first; empty when git keeps no reflog for it."""
+    # %gd with a date format holds the time instead of a number that changes
+    # with every move.
+    out = run_git(
+        ["log", "-g", "--no-show-signature", "--date=raw", "--format=%H%x09%gd%x09%gs", f"refs/heads/{branch}", "--"],
+        cwd=cwd, check=False,
+    )
+    log = []
+    for line in reversed(out.split("\n") if out else []):
+        parts = line.split("\t", 2)
+        if len(parts) < 2:
+            return []
+        when = parts[1][parts[1].rfind("@{") + 1:]
+        log.append(ReflogEntry(parts[0], when, parts[2] if len(parts) == 3 else ""))
+    return log
+
+
+def reflog_mark(log: list[ReflogEntry]) -> str:
+    """Identify a reflog as it is now by its number of entries and a hash of them, or "" for an empty one."""
+    if not log:
+        return ""
+    data = "".join(f"{e.sha}\t{e.time}\t{e.message}\n" for e in log)
+    return f"{len(log)}:{hashlib.sha256(data.encode('utf-8')).hexdigest()}"
+
+
+def reflog_continues(log: list[ReflogEntry], mark: str) -> int:
+    """How many entries log had when mark was taken, if it still starts with exactly those, else 0.
+
+    It is 0 when the branch was deleted and made again, another one was
+    renamed to its name, or git expired old entries.
+    """
+    count = mark.partition(":")[0]
+    n = int(count) if re.fullmatch(r"[0-9]{1,9}", count) else 0
+    return n if 0 < n <= len(log) and reflog_mark(log[:n]) == mark else 0
 
 
 def worktree_branches(cwd: str | None = None) -> dict[str, str]:

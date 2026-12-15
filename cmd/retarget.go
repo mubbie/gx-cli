@@ -148,6 +148,7 @@ func runRetarget(cmd *cobra.Command, args []string) error {
 		ui.PrintSuccess(fmt.Sprintf("Rebased and pushed %s", branch))
 	}
 
+	forgetStoppedBranch(branch)
 	// The branch now sits on base, which may be origin/<target>.
 	if err := stack.RecordRelationship(branch, newTarget); err != nil {
 		ui.PrintError(fmt.Sprintf("Failed to update stack config: %s", err))

@@ -9,7 +9,7 @@ from typing import Optional
 import typer
 from rich.markup import escape
 
-from gx.commands.sync import _handle_rebase_failure
+from gx.commands.sync import _handle_rebase_failure, forget_stopped_branch
 from gx.utils.display import (
     confirm_action,
     console,
@@ -160,6 +160,7 @@ def retarget(
     else:
         print_error(f"Rebased but failed to push: {push_error}")
 
+    forget_stopped_branch(branch)
     # The branch now sits on base, which may be origin/<target>.
     record_relationship(branch, new_target)
     update_parent_head(branch, base)

@@ -2551,6 +2551,303 @@ def test_sync_that_changes_nothing_keeps_what_a_stop_knew(tmp_path):
         assert r.git("rev-parse", "B") == r.git("rev-parse", "B", cwd=r.origin)
 
 
+# ---------------------------------------------------------------------------
+# A stopped sync's saved state and branches that changed since
+# ---------------------------------------------------------------------------
+
+def _stop_at(at: str, stale_b: bool = False) -> Callable[[Repo], None]:
+    """main -> A (a1, a2) -> B (b1), all pushed; the sync conflicts in branch at.
+
+    With stale_b, stack.json has B on a1, as if A got a2 later.
+    """
+    def setup(r: Repo) -> None:
+        r.branch("A", "main")
+        r.commit("a1", "cf.txt" if at == "A" else "a1.txt", "a1\n")
+        r.commit("a2")
+        r.branch("B", "A")
+        r.commit("b1", "cf.txt" if at == "B" else "b1.txt", "b1\n")
+        r.stack({"A": "main", "B": "A"})
+        if stale_b:
+            path = r.work / ".git" / "gx" / "stack.json"
+            data = json.loads(path.read_text())
+            data["branches"]["B"]["parent_head"] = r.git("rev-parse", "A~1")
+            path.write_text(json.dumps(data))
+        r.push("A", "B")
+        r.git("checkout", "-q", "main")
+        r.commit("m2", "cf.txt", "from main\n")
+        r.push("main")
+        r.git("checkout", "-q", "B")
+    return setup
+
+
+def _shorten_a(r: Repo) -> None:
+    r.git("checkout", "-q", "A")
+    r.git("reset", "-q", "--hard", "HEAD~1")
+    r.git("push", "-q", "--force", "origin", "A")
+
+
+def _each(go: Result, py: Result, step: Callable[[Repo], None]) -> None:
+    for res in (go, py):
+        step(res.repo)
+
+
+def _has_commits(go: Result, py: Result, branch: str, expected: list[str]) -> None:
+    """branch holds exactly expected on top of main, locally and on the remote."""
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert r.subjects(branch, "main") == expected, res.out
+        assert r.git("rev-parse", branch) == r.git("rev-parse", branch, cwd=r.origin), res.out
+        assert "Leaving out" not in res.out, res.out
+
+
+@pytest.mark.parametrize("extra", [["a3"], []], ids=["more", "only-a2"])
+@pytest.mark.parametrize("ending", ["finish", "nuke"])
+def test_sync_keeps_a_commit_split_off_after_a_stopped_sync(tmp_path, ending, extra):
+    # The stopped sync's saved state said A ended at a2, so a later gx sync
+    # took a2 for A's and force-pushed A2, a branch it never saw, without it.
+    go, py = both(tmp_path, _stop_at("B"), ["sync", "--no-fetch"])
+    if ending == "finish":
+        def finish(r: Repo) -> None:
+            _resolve_cf(r)
+            r.git("push", "-q", "--force", "origin", "B")
+        _each(go, py, finish)
+    else:
+        def abandon(r: Repo) -> None:
+            r.git("rebase", "--abort")
+            r.git("checkout", "-q", "A")
+        go, py = again(go, py, ["nuke", "B", "-y"], "y\n", before=abandon)
+        assert go.code == 0, go.out
+
+    def split(r: Repo) -> None:
+        r.git("checkout", "-q", "-b", "A2", "A")
+        for c in extra:
+            r.commit(c)
+        _shorten_a(r)
+    go, py = again(go, py, ["retarget", "A2", "A"], "y\n", before=split)
+    go, py = again(go, py, ["sync", "--no-fetch"], before=lambda r: r.git("checkout", "-q", "A2"))
+    _has_commits(go, py, "A2", [*extra, "a2", "a1"])
+
+
+def test_sync_keeps_a_commit_moved_into_a_recreated_branch(tmp_path):
+    # The same through the fork point saved for B, which was nuked since and
+    # made again with a2 as its own commit.
+    go, py = both(tmp_path, _stop_at("A"), ["sync", "--no-fetch"])
+    assert go.snap["sync_state"]["fork_points"]["B"] and "finished" not in go.snap["sync_state"]
+
+    def abandon(r: Repo) -> None:
+        r.git("rebase", "--abort")
+        r.git("checkout", "-q", "A")
+    go, py = again(go, py, ["nuke", "B", "-y"], "y\n", before=abandon)
+    for res in (go, py):
+        # nuke dropped B from what later syncs may use; --continue refuses.
+        assert "B" not in res.snap["sync_state"]["reflogs"], res.out
+        assert "B" not in res.snap["sync_state"].get("parent_heads", {}), res.out
+
+    def recreate(r: Repo) -> None:
+        r.branch("B", "A", "b_new")
+        _shorten_a(r)
+    go, py = again(go, py, ["retarget", "B", "A"], "y\n", before=recreate)
+    go, py = again(go, py, ["sync", "--no-fetch", "A", "B"])
+    for res in (go, py):
+        r = res.repo
+        assert res.code == 0, res.out
+        assert r.subjects("B", "A") == ["b_new", "a2"], res.out
+        assert r.git("rev-parse", "B") == r.git("rev-parse", "B", cwd=r.origin)
+
+
+def test_sync_keeps_a_commit_on_a_renamed_parent(tmp_path):
+    # A was renamed to A_full and a shorter A made: A_full, stacked on the new
+    # A, lost a2.
+    go, py = both(tmp_path, _stop_at("B"), ["sync", "--no-fetch"])
+
+    def rename(r: Repo) -> None:
+        _resolve_cf(r)
+        r.git("checkout", "-q", "--detach")
+        r.git("branch", "-m", "A", "A_full")
+        r.git("branch", "A", "A_full~1")
+        r.git("push", "-q", "--force", "origin", "A")
+    go, py = again(go, py, ["retarget", "A_full", "A"], "y\n", before=rename)
+    go, py = again(go, py, ["sync", "--no-fetch", "main", "A", "A_full"])
+    _has_commits(go, py, "A_full", ["a2", "a1"])
+    # B was finished on the old A, which the new one isn't: a2 stays there too.
+    go, py = again(go, py, ["sync", "--no-fetch", "main", "A", "B"])
+    _has_commits(go, py, "B", ["b1", "a2", "a1"])
+
+
+def _recreate_with_git(r: Repo) -> None:
+    r.git("rebase", "--abort")
+    r.git("checkout", "-q", "A")
+    r.git("branch", "-q", "-D", "B")
+    r.branch("B", "A", "b_new")
+
+
+def _reset_and_rebuild(r: Repo) -> None:
+    r.git("rebase", "--abort")
+    r.git("checkout", "-q", "-B", "B", "A")
+    r.commit("b_new")
+
+
+def _take_the_name(r: Repo) -> None:
+    r.git("rebase", "--abort")
+    r.branch("other", "A", "b_new")
+    r.git("branch", "-M", "other", "B")
+
+
+def _finish_then_rebuild(r: Repo) -> None:
+    if r.snapshot()["sync_state"]["stopped_at"] == "A":
+        # Finishing A moves it; B is still on the old a2.
+        r.git("rebase", "--abort")
+    else:
+        _resolve_cf(r)
+    r.git("checkout", "-q", "-B", "B", "A")
+    r.commit("b_new")
+
+
+@pytest.mark.parametrize("at", ["A", "B"])
+@pytest.mark.parametrize("rebuild", [_recreate_with_git, _reset_and_rebuild, _take_the_name, _finish_then_rebuild],
+                         ids=["delete", "reset", "rename", "finish-reset"])
+def test_sync_ignores_the_state_for_a_branch_rebuilt_with_git(tmp_path, at, rebuild):
+    # Plain git leaves stack.json as the stopped sync saw it, so only B's
+    # reflog and commits tell that it is another branch.
+    go, py = both(tmp_path, _stop_at(at, stale_b=True), ["sync", "--no-fetch"])
+    assert go.snap["sync_state"]["stopped_at"] == at, go.out
+
+    def rework(r: Repo) -> None:
+        rebuild(r)
+        _shorten_a(r)
+        r.git("-c", "core.editor=true", "rebase", "-q", "-X", "theirs", "main")
+        # B's old tip is in no reflog any more: the lease would refuse it.
+        r.git("push", "-q", "--force", "origin", "B")
+    go, py = again(go, py, ["sync", "--no-fetch", "main", "A", "B"], before=rework)
+    _has_commits(go, py, "B", ["b_new", "a2", "a1"])
+
+
+def test_sync_ignores_the_state_for_a_branch_made_again_on_the_same_commit(tmp_path):
+    # Every commit and stack.json match what the stopped sync saw; only the
+    # reflog tells that the user made this B anew.
+    go, py = both(tmp_path, _stop_at("B", stale_b=True), ["sync", "--no-fetch"])
+
+    def rework(r: Repo) -> None:
+        r.git("rebase", "--abort")
+        tip = r.git("rev-parse", "B")
+        r.git("checkout", "-q", "A")
+        r.git("branch", "-q", "-D", "B")
+        r.git("branch", "B", tip)
+        _shorten_a(r)
+    go, py = again(go, py, ["sync", "--no-fetch", "main", "A", "B"], before=rework)
+    for res in (go, py):
+        # b1 conflicts with main again, with a2 below it as before.
+        assert res.code == 1 and "Sync stopped at B." in res.out, res.out
+        assert "Leaving out" not in res.out, res.out
+        assert "a2" in res.repo.subjects("HEAD", "main"), res.out
+
+
+def test_sync_ignores_the_state_once_stack_json_changed(tmp_path):
+    # Another worktree's gx, or the user, gave B an earlier parent_head: a2 is
+    # B's own now, though its commits and reflog are the same.
+    go, py = both(tmp_path, _stop_at("A"), ["sync", "--no-fetch"])
+
+    def restack(r: Repo) -> None:
+        r.git("rebase", "--abort")
+        path = r.work / ".git" / "gx" / "stack.json"
+        data = json.loads(path.read_text())
+        data["branches"]["B"]["parent_head"] = r.git("rev-parse", "B~2")
+        path.write_text(json.dumps(data))
+        _shorten_a(r)
+        r.git("-c", "core.editor=true", "rebase", "-q", "-X", "theirs", "main")
+    go, py = again(go, py, ["sync", "--no-fetch", "main", "A", "B"], before=restack)
+    _has_commits(go, py, "B", ["b1", "a2", "a1"])
+
+
+def test_sync_ignores_the_state_without_a_matching_reflog(tmp_path):
+    go, py = both(tmp_path, _stop_at("B"), ["sync", "--no-fetch"])
+
+    def expire(r: Repo) -> None:
+        _resolve_cf(r)
+        _shorten_a(r)
+        r.git("push", "-q", "--force", "origin", "B")
+        r.git("reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all")
+    go, py = again(go, py, ["sync", "--no-fetch", "main", "A", "B"], before=expire)
+    _has_commits(go, py, "B", ["b1", "a2", "a1"])
+
+
+def test_sync_says_which_commits_the_saved_state_leaves_out(tmp_path):
+    # B was finished by hand on top of a2, then a2 was dropped from A. The
+    # state still describes B, so a2 is left out, and gx says so.
+    go, py = both(tmp_path, _stop_at("B"), ["sync", "--no-fetch"])
+    tips = {}
+
+    def finish(r: Repo) -> None:
+        _resolve_cf(r)
+        tips[r.work] = (r.git("rev-parse", "B"), r.git("log", "-1", "--format=%H", "A")[:7])
+        _shorten_a(r)
+    go, py = again(go, py, ["sync", "--dry-run", "main", "A", "B"], before=finish)
+    for res in (go, py):
+        assert "Leave out of B 1 commit that A no longer has:" in res.out, res.out
+        assert f"{tips[res.repo.work][1]} a2" in res.out, res.out
+    go, py = again(go, py, ["sync", "--no-fetch", "main", "A", "B"])
+    for res in (go, py):
+        r = res.repo
+        tip, a2 = tips[r.work]
+        assert res.code == 0, res.out
+        assert "Leaving out of B 1 commit that A no longer has:" in res.out, res.out
+        assert f"    {a2} a2\n" in res.out, res.out
+        assert f"B was on {tip}. To get that back: git branch <name> {tip}" in res.out, res.out
+        assert r.subjects("B", "main") == ["b1", "a1"], res.out
+        assert r.subjects(tip, "main") == ["b1", "a2", "a1"]
+
+
+def test_continue_says_which_commits_the_saved_state_leaves_out(tmp_path):
+    go, py = both(tmp_path, _stop_at("A", stale_b=True), ["sync", "--no-fetch"])
+    tips = {}
+
+    def finish(r: Repo) -> None:
+        _resolve_cf(r)
+        r.git("checkout", "-q", "A")
+        r.git("reset", "-q", "--hard", "HEAD~1")
+        tips[r.work] = r.git("rev-parse", "B")
+    go, py = again(go, py, ["sync", "--continue", "--no-fetch"], before=finish)
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert "Leaving out of B 1 commit that A no longer has:" in res.out, res.out
+        assert f"B was on {tips[res.repo.work]}." in res.out, res.out
+        assert res.repo.subjects("B", "main") == ["b1", "a1"], res.out
+
+
+def _with_sibling(conflict: bool) -> Callable[[Repo], None]:
+    def setup(r: Repo) -> None:
+        _stop_at("B")(r)
+        r.branch("D", "main~1")
+        r.commit("d1", "cf.txt" if conflict else "d1.txt", "d1\n")
+        r.stack({"A": "main", "B": "A", "D": "main"})
+        r.git("checkout", "-q", "B")
+    return setup
+
+
+def test_syncing_another_stack_keeps_a_stopped_sync(tmp_path):
+    # A finished sync of any other branch deleted the one saved state.
+    go, py = both(tmp_path, _with_sibling(False), ["sync", "--no-fetch"])
+    saved = {res.repo.work: res.snap["sync_state"] for res in (go, py)}
+    go, py = again(go, py, ["sync", "--no-fetch", "main", "D"], before=_resolve_cf)
+    for res in (go, py):
+        assert res.code == 0, res.out
+        assert res.snap["sync_state"] == saved[res.repo.work]
+    go, py = again(go, py, ["sync", "--continue", "--no-fetch"])
+    for res in (go, py):
+        assert res.code == 0 and "Pushed B" in res.out, res.out
+        assert res.snap["sync_state"] is None
+
+
+def test_a_second_stopped_sync_says_it_replaces_the_first(tmp_path):
+    go, py = both(tmp_path, _with_sibling(True), ["sync", "--no-fetch"])
+    go, py = again(go, py, ["sync", "--no-fetch", "main", "D"], before=_resolve_cf)
+    for res in (go, py):
+        assert res.code == 1, res.out
+        assert "This replaces the stopped sync of main -> A -> B:" in " ".join(res.out.split()), res.out
+        assert res.snap["sync_state"]["chain"] == ["main", "D"]
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="replaces git with a shell script")
 def test_sync_says_only_that_the_abort_failed(tmp_path):
     # Go also printed "sync stopped: a branch did not end up where expected"

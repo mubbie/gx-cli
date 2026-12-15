@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import typer
 
+from gx.commands.sync import forget_stopped_branch
 from gx.utils.display import (
     confirm_action,
     console,
@@ -190,6 +191,7 @@ def sweep(
                 try:
                     run_git(["branch", "-d", "--", b["name"]])
                     print_success(f"Deleted {b['name']}")
+                    forget_stopped_branch(b["name"])
                 except GitError as e:
                     print_error(f"Failed to delete {b['name']}: {e}")
                     failed = True
@@ -200,6 +202,7 @@ def sweep(
                 try:
                     run_git(["branch", "-D", "--", b["name"]])
                     print_success(f"Deleted {b['name']}")
+                    forget_stopped_branch(b["name"])
                 except GitError as e:
                     print_error(f"Failed to delete {b['name']}: {e}")
                     failed = True

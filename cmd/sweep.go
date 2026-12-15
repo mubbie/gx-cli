@@ -146,6 +146,7 @@ func runSweep(cmd *cobra.Command, args []string) error {
 				ui.PrintError(fmt.Sprintf("Failed to delete %s: %s", b, err))
 			} else {
 				ui.PrintSuccess(fmt.Sprintf("Deleted %s", b))
+				forgetStoppedBranch(b)
 			}
 		}
 	}
@@ -156,6 +157,7 @@ func runSweep(cmd *cobra.Command, args []string) error {
 				ui.PrintError(fmt.Sprintf("Failed to delete %s: %s", b, err))
 			} else {
 				ui.PrintSuccess(fmt.Sprintf("Deleted %s", b))
+				forgetStoppedBranch(b)
 			}
 		}
 	}

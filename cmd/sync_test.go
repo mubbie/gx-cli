@@ -641,3 +641,117 @@ func TestSyncThatChangesNothingKeepsAStoppedSync(t *testing.T) {
 		t.Fatalf("conflicts in %q", got)
 	}
 }
+
+// stopIn syncs main -> A (a1, a2) -> B (b1) into a conflict in branch at.
+func stopIn(t *testing.T, at string) (work, origin string) {
+	t.Helper()
+	work, origin = newOriginRepo(t)
+	add := func(branch, file string) {
+		if branch == at {
+			file = "cf.txt"
+			writeFileT(t, work, file, "from "+branch+"\n")
+			gitT(t, work, "add", file)
+			gitT(t, work, "commit", "--quiet", "-m", "add "+branch+"1")
+			return
+		}
+		commitFile(t, work, file)
+	}
+	gitT(t, work, "checkout", "--quiet", "-b", "A")
+	add("A", "a1")
+	commitFile(t, work, "a2")
+	gitT(t, work, "checkout", "--quiet", "-b", "B")
+	add("B", "b1")
+	writeStack(t, work, map[string]string{"A": "main", "B": "A"})
+	gitT(t, work, "push", "--quiet", "origin", "A", "B")
+	gitT(t, work, "checkout", "--quiet", "main")
+	writeFileT(t, work, "cf.txt", "from main\n")
+	gitT(t, work, "add", "cf.txt")
+	gitT(t, work, "commit", "--quiet", "-m", "m2")
+	gitT(t, work, "push", "--quiet", "origin", "main")
+	gitT(t, work, "checkout", "--quiet", "B")
+	if err := runGx(t, work, "sync", "--no-fetch"); err == nil {
+		t.Fatalf("expected a conflict in %s", at)
+	}
+	return work, origin
+}
+
+// The state a stopped sync saved outlived the sync, and a later plain gx sync
+// used it for branches it no longer described: a2, moved from A into another
+// branch, was force-pushed away.
+func TestSyncKeepsACommitMovedOutOfABranchAfterAStop(t *testing.T) {
+	shortenA := func(t *testing.T, work string) {
+		gitT(t, work, "checkout", "--quiet", "A")
+		gitT(t, work, "reset", "--quiet", "--hard", "HEAD~1")
+		gitT(t, work, "push", "--quiet", "--force", "origin", "A")
+	}
+	gx := func(t *testing.T, work string, args ...string) {
+		t.Helper()
+		withInput(t, "y\n")
+		if err := runGx(t, work, args...); err != nil {
+			t.Fatalf("gx %v: %v", args, err)
+		}
+	}
+	abandon := func(t *testing.T, work string) {
+		gitT(t, work, "rebase", "--abort")
+		gitT(t, work, "checkout", "--quiet", "A")
+		gx(t, work, "nuke", "B", "-y")
+	}
+	for name, c := range map[string]struct {
+		at, branch string
+		rework     func(t *testing.T, work string)
+		sync       []string
+	}{
+		"split": {"B", "A2", func(t *testing.T, work string) {
+			abandon(t, work)
+			gitT(t, work, "checkout", "--quiet", "-b", "A2", "A")
+			shortenA(t, work)
+			gx(t, work, "retarget", "A2", "A")
+			gitT(t, work, "checkout", "--quiet", "A2")
+		}, []string{"sync", "--no-fetch"}},
+		"recreated": {"A", "B", func(t *testing.T, work string) {
+			abandon(t, work)
+			gitT(t, work, "checkout", "--quiet", "-b", "B", "A")
+			commitFile(t, work, "b_new")
+			shortenA(t, work)
+			gx(t, work, "retarget", "B", "A")
+		}, []string{"sync", "--no-fetch", "A", "B"}},
+		"renamed": {"B", "A_full", func(t *testing.T, work string) {
+			gitT(t, work, "rebase", "--abort")
+			gitT(t, work, "checkout", "--quiet", "--detach")
+			gitT(t, work, "branch", "-m", "A", "A_full")
+			gitT(t, work, "branch", "A", "A_full~1")
+			gitT(t, work, "push", "--quiet", "--force", "origin", "A")
+			gx(t, work, "retarget", "A_full", "A")
+		}, []string{"sync", "--no-fetch", "main", "A", "A_full"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			work, origin := stopIn(t, c.at)
+			c.rework(t, work)
+			gx(t, work, c.sync...)
+			for _, dir := range []string{work, origin} {
+				if got := subjects(t, dir, "A.."+c.branch); !strings.Contains(got, "add a2") {
+					t.Errorf("%s in %s lost a2: %q", c.branch, dir, got)
+				}
+			}
+		})
+	}
+}
+
+// Of two commits where neither contains the other (the branch merged both),
+// the plan made without the stopped sync stands, whichever way round they are.
+func TestIsLaterNeedsOneLine(t *testing.T) {
+	// base -> x, base -> y
+	above := map[string]bool{"base x": true, "base y": true}
+	isAncestor := func(a, b string) bool { return a == b || above[a+" "+b] }
+	for _, c := range []struct {
+		fork, base string
+		want       bool
+	}{
+		{"base", "x", true}, {"x", "base", false}, {"x", "y", false}, {"y", "x", false},
+		{"x", "x", false}, {"", "x", false}, {"x", "", false},
+	} {
+		if got := isLater(isAncestor, c.fork, c.base); got != c.want {
+			t.Errorf("isLater(%q, %q) = %v, want %v", c.fork, c.base, got, c.want)
+		}
+	}
+}

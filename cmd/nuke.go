@@ -121,6 +121,7 @@ func runNuke(cmd *cobra.Command, args []string) error {
 				continue
 			}
 			ui.PrintSuccess(fmt.Sprintf("Deleted local branch %s", b))
+			forgetStoppedBranch(b)
 		}
 		if !localOnly && git.RemoteBranchExists(b) {
 			// A successful push --delete also removes the tracking ref. Only drop
@@ -176,6 +177,7 @@ func nukeOrphans(cmd *cobra.Command) error {
 			ui.PrintError(fmt.Sprintf("Failed to delete %s: %s", o.Name, err))
 		} else {
 			ui.PrintSuccess(fmt.Sprintf("Deleted %s", o.Name))
+			forgetStoppedBranch(o.Name)
 			stack.RemoveBranch(o.Name)
 		}
 	}
